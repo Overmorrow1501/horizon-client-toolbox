@@ -3,7 +3,7 @@ FROM oraclelinux:9
 LABEL maintainer="moro"
 LABEL version="0.0.1"
 # Update this URL as necessary
-ENV URL https://download3.omnissa.com/software/CART26FQ4_LIN64_RPMPKG_2512.1/Omnissa-Horizon-Client-2512-8.17.1-22261155021.x64.rpm
+ENV URL="https://download3.omnissa.com/software/CART26FQ4_LIN64_RPMPKG_2512.1/Omnissa-Horizon-Client-2512-8.17.1-22261155021.x64.rpm"
 
 
 RUN dnf update -y && \
