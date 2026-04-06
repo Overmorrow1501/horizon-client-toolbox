@@ -1,4 +1,4 @@
-name: CI/CD â�� React.js Application with Docker
+name: CI/CD Build docker
 
 on:
   push:
