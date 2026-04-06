@@ -6,7 +6,7 @@ LABEL version="0.0.1"
 ENV URL="https://download3.omnissa.com/software/CART26FQ4_LIN64_RPMPKG_2512.1/Omnissa-Horizon-Client-2512-8.17.1-22261155021.x64.rpm"
 
 RUN dnf update -y && \
-    dnf install -y oracle-epel-release-el9.x86_64  && \
+    dnf install -y oracle-epel-release-el9  && \
     dnf install -y systemd sudo libxkbfile \
         atk at-spi2-atk gtk3 cairo gdk-pixbuf2 \
         libsecret usbutils opensc pcsc-lite \
