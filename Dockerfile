@@ -1,4 +1,5 @@
-FROM oraclelinux:9   ## Good old stable release
+## Good Old stable release
+FROM oraclelinux:9 
 LABEL maintainer="moro"
 LABEL version="0.0.1"
 # Update this URL as necessary
@@ -10,7 +11,8 @@ RUN dnf update -y && \
     dnf install -y systemd sudo libxkbfile \
         atk at-spi2-atk gtk3 cairo gdk-pixbuf2 \
         libsecret usbutils opensc pcsc-lite \
-        ccid openssl-libs openfortivpn wireguard-tools bash-completion && \
+        ccid openssl-libs openfortivpn wireguard-tools bash-completion openssh-clients && \
+    dnf remove -y openssh-server && \
     dnf install -y $URL \
     && dnf clean all && rm -rf /var/cache/dnf
 
@@ -42,6 +44,8 @@ CMD [ "/usr/sbin/init" ]
 ## Build
 # git clone https://github.com/Overmorrow1501/horizon-client-toolbox.git
 # cd horizon-client-toolbox && podman build -t horizon-client-toolbox .
-## Run using distrobox
+## Run using distrobox - If user wants to run Openforti, which requires pppd, rootfull container must be used
 # distrobox create --unshare-netns --root  --init --image localhost/horizon-client-toolbox  --name XXXXX
+# distrobox create --root --unshare-netns --unshare-ipc --unshare-process   --init --image localhost/horizon-client-toolbox  --name XXXXX
+
 
