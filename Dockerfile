@@ -1,5 +1,14 @@
+## Build stage for the Horizon compatibility shim (see below), so the final image carries no compiler
+FROM oraclelinux:9 AS shim
+RUN dnf install -y gcc libX11-devel && mkdir -p /out && printf '%s\n' \
+    '#include <X11/Xlib.h>' \
+    '#include <errno.h>' \
+    'int XSetModifierMapping(Display *d, XModifierKeymap *m) { (void)d; (void)m; return MappingSuccess; }' \
+    'int iopl(int level) { if (level == 0) return 0; errno = EPERM; return -1; }' \
+    > /tmp/horizon-compat.c && gcc -shared -fPIC -O2 -o /out/libhorizon-compat.so /tmp/horizon-compat.c
+
 ## Good Old stable release
-FROM oraclelinux:9 
+FROM oraclelinux:9
 LABEL maintainer="moro"
 LABEL version="0.0.1"
 # Update this URL as necessary
@@ -9,20 +18,46 @@ RUN dnf update -y && \
     dnf install -y oracle-epel-release-el9  && \
     dnf install -y systemd sudo libxkbfile \
         atk at-spi2-atk gtk3 cairo gdk-pixbuf2 \
-        libsecret usbutils opensc pcsc-lite \
+        libsecret usbutils opensc-0.23.0-6.el9 pcsc-lite \
         ccid openssl-libs openfortivpn wireguard-tools bash-completion openssh-clients && \
     dnf remove -y openssh-server && \
-    dnf install -y $URL \
+    dnf install -y $URL && \
+    echo 'excludepkgs=opensc' >> /etc/dnf/dnf.conf \
     && dnf clean all && rm -rf /var/cache/dnf
 
-## https://wiki.archlinux.org/title/Common_Access_Card 
+## https://wiki.archlinux.org/title/Common_Access_Card
+## Keep Omnissa's bundled OpenSSL 3.0: with the system 3.5 "View Certificate" aborts (CdkSsl_GetPublicKey).
+## opensc is loaded into the client, so it is pinned to 0.23.0-6, the last EL9 build needing only OPENSSL_3.0.0.
 RUN mkdir -p /usr/lib/omnissa/horizon/pkcs11/ \
-    && ln -s /usr/lib64/pkcs11/opensc-pkcs11.so /usr/lib/omnissa/horizon/pkcs11/libopenscpkcs11.so \
-    && ln -sf /usr/lib64/libcrypto.so.3 /usr/lib/omnissa/libcrypto.so.3 \
-    && ln -sf /usr/lib64/libssl.so.3 /usr/lib/omnissa/libssl.so.3
+    && ln -s /usr/lib64/pkcs11/opensc-pkcs11.so /usr/lib/omnissa/horizon/pkcs11/libopenscpkcs11.so
 
-## pcsc - NEEDED FOR non root user https://www.reddit.com/r/redhat/comments/17qwtmb/rhel_pcsclite_unauthorized_pcsc_client/ 
-RUN cat << EOF > /etc/polkit-1/rules.d/00-test.rules     
+## Horizon needs GLIBCXX_3.4.30, EL9 has 3.4.29: use Omnissa's bundled libstdc++ for every process (not only via the launcher), then fail the build if the C++ ABI
+## or opensc against Omnissa's OpenSSL still doesn't resolve
+RUN echo /usr/lib/omnissa/gcc > /etc/ld.so.conf.d/omnissa-gcc.conf && ldconfig \
+    && ! find /usr/lib/omnissa /usr/lib/pcoip /usr/lib/libclientSdkCPrimitive.so /usr/lib/libpcoip_client.so -type f \
+         -exec ldd -r {} + 2>&1 | grep -E 'GLIBCXX|CXXABI' \
+    && ! LD_LIBRARY_PATH=/usr/lib/omnissa ldd -r /usr/lib64/pkcs11/opensc-pkcs11.so 2>&1 | grep -E 'OPENSSL_|undefined'
+
+## horizon-protocol calls XSetModifierMapping when a session starts; on Xwayland the resulting mapping change makes GDK
+## abort the client (XKEYBOARD XkbGetMapChanges BadValue) and the session closes. Preload a no-op only into Horizon.
+## Horizon also VERIFYs iopl(0) (dropping I/O privilege, hostinfoPosix.c) before starting horizon-protocol; podman's
+## default seccomp blocks iopl, so outside a privileged container the client panics. Lowering to 0 is a no-op here; any
+## other level is still refused.
+## /usr/local/bin is ahead of /usr/bin in PATH, so this wrapper replaces the vendor launcher for `horizon-client`.
+COPY --from=shim /out/libhorizon-compat.so /usr/local/lib/libhorizon-compat.so
+## distrobox --root (1.8.x) does not pass XAUTHORITY in; fall back to the session's Xwayland cookie (GNOME, then KDE).
+RUN printf '%s\n' '#!/bin/sh' \
+    'export LD_PRELOAD=/usr/local/lib/libhorizon-compat.so${LD_PRELOAD:+:$LD_PRELOAD}' \
+    'if [ -z "$XAUTHORITY" ]; then' \
+    '    for f in /run/user/$(id -u)/.mutter-Xwaylandauth.* /run/user/$(id -u)/xauth_*; do' \
+    '        [ -r "$f" ] && { export XAUTHORITY="$f"; break; }' \
+    '    done' \
+    'fi' \
+    'exec /usr/bin/horizon-client "$@"' > /usr/local/bin/horizon-client \
+    && chmod 755 /usr/local/bin/horizon-client
+
+## pcsc - NEEDED FOR non root user https://www.reddit.com/r/redhat/comments/17qwtmb/rhel_pcsclite_unauthorized_pcsc_client/
+RUN cat << EOF > /etc/polkit-1/rules.d/00-test.rules
     polkit.addRule(function(action, subject) {
     if (action.id == "org.debian.pcsc-lite.access_pcsc" &&
     subject.isInGroup("wheel")) {
@@ -45,6 +80,5 @@ CMD [ "/usr/sbin/init" ]
 # cd horizon-client-toolbox && podman build -t horizon-client-toolbox .
 ## Run using distrobox - If user wants to run Openforti, which requires pppd, rootfull container must be used
 # distrobox create --unshare-netns --root  --init --image localhost/horizon-client-toolbox  --name XXXXX
-# distrobox create --root --unshare-netns --unshare-ipc --unshare-process   --init --image localhost/horizon-client-toolbox  --name XXXXX
-
-
+# Don't use --unshare-ipc: the host X server must see the client's MIT-SHM segments (else BadShmSeg and the session closes)
+# distrobox create --root --unshare-netns --unshare-process   --init --image localhost/horizon-client-toolbox  --name XXXXX

@@ -1,0 +1,204 @@
+# Troubleshooting
+
+How to find out, on your own machine, why Horizon fails in this container. Each section is a symptom, the commands that confirm the cause, and the fix. The background for each fix is in [REPORT.md](REPORT.md).
+
+## Running commands inside the container
+
+Replace `NAME` with your container's name.
+
+| Setup | Run as your user | Run as root |
+| --- | --- | --- |
+| distrobox | `distrobox enter --root NAME -- <cmd>` | `distrobox enter --root NAME -- sudo <cmd>` |
+| `horizon-toolbox.sh` | `sudo podman exec --user "$USER" NAME <cmd>` | `sudo podman exec NAME <cmd>` (or `./horizon-toolbox.sh shell`) |
+
+Commands below marked **(in container)** run inside it; the rest run on the host.
+
+## Where to look first
+
+1. **The terminal you started `horizon-client` from.** Fatal GTK/X errors and Horizon's `VERIFY` messages only go there.
+2. **Horizon's logs (in container):** `ls -t /tmp/omnissa-$USER/`
+   - `horizon-client-<pid>.log`: login, broker, certificate checks, launch.
+   - `horizon-crtbora-<pid>.log`: the UI side of a session (window, connection state).
+   - `horizon-protocol-<pid>.log`: the session process (display, X errors, disconnect reason). **Missing = the session process never started.**
+3. **Kernel log (host):** crashes show up as traps.
+   ```bash
+   journalctl -k --since "-30min" | grep -E 'horizon.*(trap|segfault)'
+   ```
+   `trap int3 … in libglib-2.0.so` means glib hit a fatal error (an abort, not a memory bug).
+
+## Symptom index
+
+| Symptom | Section |
+| --- | --- |
+| `version 'GLIBCXX_3.4.30' not found` | [C++ runtime](#glibcxx_3430-not-found) |
+| `Trace/breakpoint trap` after the certificate warning or on "View Certificate" | [OpenSSL](#crash-on-the-certificate-dialog) |
+| Session window opens and closes at once; `BadShmSeg` in the session log | [IPC namespace](#badshmseg-session-closes-immediately) |
+| Session closes; terminal shows `request_code 135 (XKEYBOARD) minor_code 8` | [Keymap error](#xkeyboard-badvalue-session-closes-immediately) |
+| `VERIFY bora/lib/misc/hostinfoPosix.c:…`, "Signal received", no session (plain podman) | [iopl / seccomp](#verify-hostinfoposixc-plain-podman) |
+| `cannot open display`, `Authorization required, but no authorization protocol specified` | [Display access](#cannot-open-display) |
+| X apps in **other** containers can't reach the display any more | [Deleted X sockets](#the-hosts-x-sockets-disappeared) |
+| No smart-card reader / card in Horizon | [Smart card](#smart-card-not-seen) |
+| openfortivpn fails | [VPN](#vpn-does-not-come-up) |
+| "Untrusted connection" warning on connect | [Certificate warning](#untrusted-connection-warning) |
+
+## `GLIBCXX_3.4.30 not found`
+
+The base system's `libstdc++` is older than Horizon needs, and the client was started without Omnissa's bundled copy.
+
+```bash
+# (in container) must print the version, with an empty environment:
+env -i /usr/lib/omnissa/horizon/bin/horizon-client --version
+# (in container) the image registers the bundled copy for every process:
+cat /etc/ld.so.conf.d/omnissa-gcc.conf      # expect /usr/lib/omnissa/gcc
+ldd -r /usr/lib/omnissa/libcrtbora.so | grep -E 'GLIBCXX|libstdc'   # expect libstdc++ => /usr/lib/omnissa/gcc/...
+```
+
+**Fix:** use an image built from this Dockerfile. It fails its own build if any Horizon library still reports a GLIBCXX/CXXABI miss.
+
+## Crash on the certificate dialog
+
+Horizon must use its own OpenSSL 3.0; with the system OpenSSL 3.5 it aborts while reading the server certificate.
+
+```bash
+# (in container) both must be regular files (Omnissa's), not symlinks to /usr/lib64:
+ls -l /usr/lib/omnissa/libcrypto.so.3 /usr/lib/omnissa/libssl.so.3
+# (in container) the smart-card module must load against Omnissa's OpenSSL (no output = good):
+LD_LIBRARY_PATH=/usr/lib/omnissa ldd -r /usr/lib64/pkcs11/opensc-pkcs11.so | grep -E 'OPENSSL_|undefined'
+rpm -q opensc                                # expect opensc-0.23.0-6.el9
+```
+
+**Fix:** use this image; don't symlink the system OpenSSL into `/usr/lib/omnissa`, and don't upgrade `opensc` past `0.23.0-6` (`-7` needs OpenSSL 3.4).
+
+## `BadShmSeg`: session closes immediately
+
+The host's X server can't read the client's shared memory because the container has its own IPC namespace.
+
+```bash
+# (in container) count the errors in the newest session log:
+grep -c BadShmSeg $(ls -t /tmp/omnissa-$USER/horizon-protocol-*.log | head -1)
+# host: Xwayland's IPC namespace ...
+sudo readlink /proc/$(pgrep -x Xwayland | head -1)/ns/ipc
+# ... must equal the container's:
+sudo readlink /proc/$(sudo podman inspect -f '{{.State.Pid}}' NAME)/ns/ipc
+sudo podman inspect -f '{{.HostConfig.IpcMode}}' NAME   # expect host
+```
+
+**Fix:** recreate the distrobox **without** `--unshare-ipc`. `horizon-toolbox.sh` uses `--ipc=host`.
+
+## `XKEYBOARD` `BadValue`: session closes immediately
+
+Horizon changes the X modifier map at session start, Xwayland rejects GTK's follow-up keymap request, and GTK exits the client. The terminal shows:
+
+```
+Gdk-WARNING **: The program 'horizon-client' received an X Window System error.
+  (Details: … error_code 2 request_code 135 (XKEYBOARD) minor_code 8)
+```
+
+```bash
+# (in container) the wrapper with the shim must be what runs:
+command -v horizon-client                    # expect /usr/local/bin/horizon-client
+grep LD_PRELOAD /usr/local/bin/horizon-client
+```
+
+**Fix:** always start `horizon-client` (the wrapper), not `/usr/bin/horizon-client` or `/usr/lib/omnissa/horizon/bin/horizon-client` directly; they skip the shim.
+
+## `VERIFY hostinfoPosix.c` (plain podman)
+
+Before starting the session process Horizon calls `iopl(0)` and aborts if it fails. Podman's default seccomp filter blocks `iopl`.
+
+```bash
+# (in container, as your user) without the shim: expect "-1 Operation not permitted" under plain podman
+python3 -c 'import ctypes,os;l=ctypes.CDLL(None,use_errno=True);r=l.iopl(0);print(r,os.strerror(ctypes.get_errno()) if r else "ok")'
+# with the shim: expect "0 ok"
+LD_PRELOAD=/usr/local/lib/libhorizon-compat.so python3 -c 'import ctypes,os;l=ctypes.CDLL(None,use_errno=True);r=l.iopl(0);print(r,os.strerror(ctypes.get_errno()) if r else "ok")'
+```
+
+**Fix:** start Horizon through the wrapper (`horizon-client`), which preloads the shim. Avoid `--cap-add SYS_RAWIO` as a workaround: it also lets root in the container raise I/O privilege on the host.
+
+## Cannot open display
+
+```bash
+# (in container, as your user) the quickest display test:
+python3 -c 'import ctypes;x=ctypes.CDLL("libX11.so.6");x.XOpenDisplay.restype=ctypes.c_void_p;print("ok" if x.XOpenDisplay(None) else "FAILED")'
+echo "DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY"   # (in container)
+ls /tmp/.X11-unix                                # (in container) must list X0 etc.
+```
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `XAUTHORITY` empty, "Authorization required" | distrobox 1.8.x drops `XAUTHORITY` for `--root` containers | `horizon-client` (the wrapper) finds the auth file in `/run/user/<uid>/` by itself; for other programs: `env XAUTHORITY=/run/user/$(id -u)/.mutter-Xwaylandauth.* <cmd>` (GNOME) |
+| `/tmp/.X11-unix` empty in the container | Something mounted over `/tmp` (podman systemd mode) | `horizon-toolbox.sh` uses its own `--tmpfs /tmp` plus a read-only `/tmp/.X11-unix` mount |
+| Works on the host, fails in a plain podman container | The X cookie is tied to the host name | Run with `--hostname "$(hostname)"` (the script does) |
+
+To see which host names your session's cookie accepts (host): `xauth -f "$XAUTHORITY" list` (entries starting with `#ffff#` are wildcards).
+
+## The host's X sockets disappeared
+
+X programs in containers with their own network namespace suddenly can't connect, while host apps still work.
+
+```bash
+ls /tmp/.X11-unix                          # host: empty?
+sudo ss -xlp | grep X11-unix               # host: but Xwayland still listens on /tmp/.X11-unix/X0
+```
+
+**Cause:** a container from this image booted with the host's `/tmp/.X11-unix` mounted **read-write**. Its systemd-tmpfiles rule `D! /tmp/.X11-unix` emptied the directory.
+
+**Fix:** log out and back in, or reboot, so Xwayland recreates its sockets. Mount `/tmp/.X11-unix` read-only, as `horizon-toolbox.sh` does.
+
+## Smart card not seen
+
+```bash
+lsusb                                                   # host: is the reader there at all?
+# (in container)
+systemctl is-active pcscd.socket                        # expect active
+id                                                      # your user must be in wheel (polkit rule)
+opensc-tool -l                                          # as your user: lists reader and card
+```
+
+- **Only one container at a time:** if two containers from this image run, their pcscd instances compete for the reader. Stop the other one.
+- **Plain podman:** the reader must be visible under `/dev/bus/usb` (the script mounts it and allows USB devices with a cgroup rule).
+
+## VPN does not come up
+
+```bash
+ls -l /dev/ppp                               # host: must exist
+# (in container) after starting openfortivpn:
+ip -br addr | grep ppp
+```
+
+- The container must be **rootful** (`distrobox create --root`, or `sudo podman`): pppd needs `/dev/ppp`.
+- With plain podman the container also needs `--cap-add NET_ADMIN` (the script adds it).
+- The VPN lives in the container's own network namespace, so host programs don't see it. That's by design.
+
+## "Untrusted connection" warning
+
+Expected: it's Horizon's own certificate check (`view.sslVerificationMode` 2 = warn), and "Continue" is safe if the server is the one you expect. To check the chain yourself:
+
+```bash
+# (in container)
+echo | openssl s_client -connect SERVER:443 -servername SERVER 2>/dev/null | grep 'Verify return'   # 0 (ok) = chain valid
+```
+
+## Harmless messages
+
+- `Failed to load module: /nix/store/…/gio/modules/…` or similar host paths: distrobox passes host GTK/GIO variables in; the container's glib can't use the host's modules.
+- `Could not load a pixbuf from /org/gtk/libgtk/theme/Adwaita/…`: cosmetic.
+- `Error in POSTIN scriptlet in rpm package omnissa-horizon-client` during the build: the install completes anyway.
+
+## Going deeper with gdb
+
+For a crash none of the above explains. Installing tools in a running container is temporary; recreating the container removes them.
+
+```bash
+# (in container, as root)
+dnf install -y gdb
+# (in container, as your user) run the client under gdb; reproduce the problem in the window:
+GDK_BACKEND=x11 LD_PRELOAD=/usr/local/lib/libhorizon-compat.so \
+  gdb -q -ex 'handle SIGPIPE nostop noprint' -ex run -ex 'bt 30' \
+  --args /usr/lib/omnissa/horizon/bin/horizon-client
+```
+
+- **To find which X request fails:** add `GDK_SYNCHRONIZE=1` (errors are then reported at the call that caused them) and `-ex 'break _XError'`.
+  - To stop only on one error kind, add `-ex 'set breakpoint pending on'` and use `break _XError if *(unsigned char*)($rsi+1) == 2 && *(unsigned char*)($rsi+10) == 135` (error code 2 = BadValue, major opcode 135).
+  - Opcode numbers differ per X server; list them with `xdpyinfo -queryExtensions`.
+- **For glib aborts (`trap int3`):** the backtrace after `run` stops at the trap; the frames below `g_log` / `g_malloc0` name the Horizon function that failed.
