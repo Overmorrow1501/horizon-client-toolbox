@@ -7,6 +7,8 @@ Getting there meant fixing five separate problems. Four were stacked on top of e
 
 Test hosts: NixOS with GNOME 50 on Wayland, rootful podman 5.8, distrobox; and Bazzite (Fedora-based) with GNOME on Wayland, podman 6.1, distrobox 1.8.2.5, SELinux enforcing.
 
+A later addition, [browser mode](#browser-mode-kasmvnc), runs Horizon on the container's own X server (KasmVNC) and shows it in a browser tab, so the host's display stack no longer matters. It was tested on the NixOS host (niri, podman 5.8.9).
+
 ## At a glance
 
 | # | Symptom | Root cause | Fix in the image | Evidence |
@@ -119,6 +121,34 @@ Found while running the image without distrobox and on a second host.
 | A real X server avoids Xwayland's keymap handling | Xephyr nested in a GNOME Wayland session | No input reached the Xephyr window: unusable. GNOME 50 ships no Xorg session |
 | Horizon's keyboard-sync options trigger the keymap error | `~/.omnissa/config` with `mks.keyboard.sync*AtGrab`, `RemoteDisplay.enableKeyboardLEDStateSync` and `mks.keyboard.enableVDPLocaleSync` set to `FALSE` | Same error |
 
+## Browser mode (KasmVNC)
+
+Goal: one image that works on any Linux host, whatever its desktop. Horizon draws on an X server inside the container, and you use it from a browser tab on the same machine, as linuxserver.io images do. Desktop mode and distrobox keep working unchanged.
+
+### Choices
+
+| Option | Outcome |
+| --- | --- |
+| KasmVNC's own EL9 RPM (`kasmvncserver_oracle_9_1.5.2_x86_64.rpm`) on the existing Oracle Linux 9 image, plus openbox from EPEL | Chosen: every fix above stays as it is; one X server that is also the web server; clipboard sync built in |
+| linuxserver.io `baseimage-selkies` | Rejected: no EL9 flavour (Alpine, Arch, Debian, Fedora 44, Kali, Ubuntu); s6 instead of systemd; the OpenSSL/opensc problem (issue 2) would have to be solved again on another distro |
+| Xvfb + x11vnc + noVNC | Rejected: three parts instead of one, clipboard only through a side panel |
+| Smart-card reader on the device with the browser | Not possible from a web page: WebUSB blocks USB class 0x0B (smart card) on purpose. The reader stays on the host, as in desktop mode |
+
+### Findings
+
+| # | Finding | Effect | Fix |
+| --- | --- | --- | --- |
+| B1 | KasmVNC's RPM needs `perl-DateTime-TimeZone`, `perl-Switch`, `perl-YAML-Tiny`, which Oracle ships only in CodeReady Builder | `dnf install` fails: `nothing provides perl-…` | Install it with `--enablerepo=ol9_codeready_builder`, for that command only. It adds about 340 packages (+330 MB) |
+| B2 | Without `-publicIP`, Xvnc asks internet services for the host's public IP at every start (for its optional UDP/WebRTC transport): log line `ICE: Querying public IP…` | Every start contacts outside servers | `-publicIP 127.0.0.1`; the log then says `Using public IP 127.0.0.1 from args` |
+| B3 | `vncserver` (KasmVNC's Perl wrapper) and `kasmvnc.yaml` aren't needed | — | The session script calls `Xvnc` directly with explicit flags. No TLS (`-sslOnly 0`): `http://127.0.0.1` counts as a secure origin for the browser |
+| B4 | No login is `-DisableBasicAuth`; with `~/.kasmpasswd` present, basic auth is on | — | The session script picks the flag from the file. The script writes the file only when `HORIZON_PASSWORD` is set, and deletes it at every start, so the login follows the current start |
+| B5 | Xvnc listens on the container's bridge address, and the 127.0.0.1 publish only limits the host side | Other containers on the podman network (and anything the host routes to it) could open the page; with no login, that gives a session with an unlocked smart card | An nftables rule in the container accepts port 6901 only from podman's gateway (where the host's published port arrives from). Tested: another container gets no answer |
+| B6 | If Xvnc died, the client relaunch loop kept failing every 2 s while the unit stayed active | The page stayed dead until `stop` | The session script exits when Xvnc is gone, systemd restarts the unit (`Restart=on-failure`), and stale `/tmp/.X1-lock` files are removed at start |
+| B7 | Horizon's server selector window: `WM_CLASS "horizon-client", "Horizon-client"`, title "Omnissa Horizon Client" | — | The openbox rule maximizes and undecorates normal `Horizon-client` windows, except the one with that title. The remote-desktop window's class couldn't be seen without a VDI, so the rule is unconfirmed |
+| B8 | The page's user is not in a login session (systemd unit, `User=`) | Could have blocked pcsc access through polkit | It doesn't: the polkit rule only checks `wheel`. `opensc-tool -l` as that user lists the reader and card |
+
+The `XSetModifierMapping` shim (issue 4) stays in the wrapper. Whether Xvnc would reject the keymap change the way Xwayland does wasn't tested.
+
 ## Dockerfile changes
 
 | Change | Why |
@@ -130,6 +160,8 @@ Found while running the image without distrobox and on a second host.
 | Build check: no GLIBCXX/CXXABI miss in Horizon files; `opensc` resolves against Omnissa's OpenSSL | Issues 1 and 2 can't come back silently on a base image, Horizon or `opensc` bump |
 | Wrapper `/usr/local/bin/horizon-client`: sets `LD_PRELOAD`, and `XAUTHORITY` when missing | Issues 4 and 5; distrobox `XAUTHORITY` finding |
 | Example `distrobox create` without `--unshare-ipc` | Issue 3 |
+| `kasmvncserver` (KasmVNC 1.5.2, `ENV KASMVNC_URL`), `openbox`, `xorg-x11-utils`, `xdotool`, `nftables`; CodeReady Builder enabled for that install | Browser mode; B1 |
+| `/usr/local/bin/horizon-session` (Xvnc + openbox + client relaunch loop), `horizon-browser@.service` (installed, not enabled), openbox rule in `/etc/xdg/openbox/rc.xml` | Browser mode; B2–B7. Not enabled, so distrobox `--init` and desktop mode never start it |
 
 The `%post` scriptlet warning during the Horizon RPM install (`update-desktop-database` missing, `sed` can't rename in `/etc`) is harmless: the install completes and the client runs.
 
@@ -139,4 +171,5 @@ The `%post` scriptlet warning during the Horizon RPM install (`update-desktop-da
 - **Certificate warning:** Horizon warns on connect even though the server's chain is valid; click "Continue".
 - **Pinned `opensc`:** if Oracle removes `0.23.0-6.el9` from its repos, the build fails at install. That's deliberate: a loud failure, not a silent regression.
 - **One container at a time** when both use the smart card: each runs its own pcscd against the same reader.
+- **Browser mode:** clipboard only (no audio, microphone or webcam), one monitor, used from this machine only. Not verified: a remote-desktop session (smart-card login, and whether the openbox rule maximizes the session window), clipboard in Chromium and Firefox, non-US keyboard symbols, the VPN with the page open (a VPN route over `10.88.0.0/16` would cut the published port).
 - **Not verified:** a full VPN + remote-session run with plain podman (which also proves Horizon calls `iopl` through the C library, where the shim can catch it), a session on the Fedora-based host (only start-up and display access were checked there), KDE's auth-file name, WireGuard, Docker.
