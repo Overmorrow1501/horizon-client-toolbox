@@ -40,6 +40,8 @@ Commands below marked **(in container)** run inside it; the rest run on the host
 | No smart-card reader / card in Horizon | [Smart card](#smart-card-not-seen) |
 | openfortivpn fails | [VPN](#vpn-does-not-come-up) |
 | "Untrusted connection" warning on connect | [Certificate warning](#untrusted-connection-warning) |
+| Browser mode: page doesn't load, black tab, or asks for a login you didn't expect | [Browser mode](#browser-mode) |
+| Browser mode: page stops working when the VPN comes up | [Browser mode](#browser-mode) |
 
 ## `GLIBCXX_3.4.30 not found`
 
@@ -178,6 +180,22 @@ Expected: it's Horizon's own certificate check (`view.sslVerificationMode` 2 = w
 # (in container)
 echo | openssl s_client -connect SERVER:443 -servername SERVER 2>/dev/null | grep 'Verify return'   # 0 (ok) = chain valid
 ```
+
+## Browser mode
+
+```bash
+curl -sI http://127.0.0.1:6901 | head -1                          # host: 200 (no login) or 401 (login)
+sudo podman exec NAME systemctl status horizon-browser@$USER       # Xvnc, openbox and the client loop
+sudo podman exec NAME journalctl -u horizon-browser@$USER -n 50
+ls -t /tmp/omnissa-$USER/                                          # (in container) Horizon's logs, as above
+```
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Connection refused | Container or unit not running, or another `HORIZON_PORT` | `./horizon-toolbox.sh stop`, then `browser` again; check the unit status |
+| Login asked although you didn't want one, or the password is forgotten | The login follows `HORIZON_PASSWORD` of the current start | `stop`, then `browser` with or without `HORIZON_PASSWORD` |
+| Black tab, a window flashes every 2 s | The client exits at once and the loop restarts it | Read the newest `horizon-client-*.log` and the journal above |
+| The page dies right after `vpn` connects | The VPN routes cover podman's bridge network (`10.88.0.0/16`), so replies to the published port go into the tunnel | `sudo podman exec NAME ip route`: a VPN route over `10.88.*` confirms it; give podman another subnet (`network.default_subnet` in `containers.conf`) |
 
 ## Harmless messages
 

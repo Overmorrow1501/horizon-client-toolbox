@@ -1,8 +1,8 @@
 # horizon-client-toolbox
 
-A container for working on a remote Omnissa Horizon desktop from any Linux host. It bundles the Horizon client, a FortiGate SSL VPN client and smart-card support, so the host needs nothing but podman, and distrobox if you use that.
+A container for working on a remote Omnissa Horizon desktop from any Linux host. It bundles the Horizon client, a FortiGate SSL VPN client and smart-card support, so the host needs nothing but podman, and distrobox if you use that. Horizon can draw on your desktop, or run on the container's own display and be used from a browser tab, so the host's desktop (GNOME, KDE, Wayland, X11, or none) doesn't matter.
 
-Based on Oracle Linux 9. Tested on GNOME on Wayland (Xwayland) on two hosts: NixOS with podman 5.8, and Fedora-based Bazzite with podman 6.1 and SELinux enforcing.
+Based on Oracle Linux 9. Desktop mode was tested on GNOME on Wayland (Xwayland) on two hosts: NixOS with podman 5.8, and Fedora-based Bazzite with podman 6.1 and SELinux enforcing. Browser mode was tested on the NixOS host; [Good to know](#good-to-know) lists what is confirmed.
 
 ## What's inside
 
@@ -12,6 +12,7 @@ Based on Oracle Linux 9. Tested on GNOME on Wayland (Xwayland) on two hosts: Nix
 | FortiGate SSL VPN | `openfortivpn` | Needs a rootful container (pppd) |
 | WireGuard tools | `wireguard-tools` | Installed, not tested |
 | Smart card | `opensc` 0.23.0-6 (pinned), `pcsc-lite`, `ccid` | pcscd runs under the container's systemd |
+| Browser display | KasmVNC 1.5.2 (`oracle_9` RPM), openbox | Only used by `horizon-toolbox.sh browser` |
 | Misc | `openssh-clients`, `usbutils`, `bash-completion`, `sudo` | |
 
 The VPN runs in the container's own network namespace. It routes only the container's traffic, not the host's.
@@ -31,6 +32,8 @@ podman save localhost/horizon-client-toolbox | sudo podman load   # rootful podm
 ```
 
 The build fails if Horizon's C++ or OpenSSL libraries stop resolving, so a broken image is never produced silently. Pushes to `main` also build and publish `overmorrow1501/horizon-client-toolbox:latest` via GitHub Actions.
+
+After a build, `tests/image-check.sh` (the browser session inside the image) and `tests/browser-smoke.sh` (`horizon-toolbox.sh browser` end to end) check browser mode. Both use `sudo podman` and the image in the rootful store.
 
 ## Run with distrobox
 
@@ -69,12 +72,127 @@ What it sets up:
 | Display | `/tmp/.X11-unix` mounted **read-only**, your Xauthority file, `--hostname` = host name (the X cookie is tied to it) |
 | Smart card | `/dev/bus/usb`, a cgroup rule for USB devices (readers plugged in later work too), `/run/udev` |
 | Audio | your PipeWire-Pulse socket, if present |
-| Files | your home directory at the same path (Horizon settings in `~/.omnissa`, the VPN config) |
+| Files | your home directory at the same path (Horizon settings in `~/.omnissa`) |
 | Your user | created in the container at start, in `wheel` (needed for smart-card access) |
 
 Environment overrides: `HORIZON_NAME` (container name, default `horizon-toolbox`), `HORIZON_IMAGE` (default `localhost/horizon-client-toolbox`), `PODMAN` (default `sudo podman`).
 
 Docker is not supported as written: the script relies on podman's systemd mode.
+
+## Run in a browser
+
+`horizon-toolbox.sh browser` starts the same container, but with its own display (KasmVNC). You use Horizon from a browser tab on the same machine, so nothing in the container needs the host's Wayland or X11.
+
+```bash
+./horizon-toolbox.sh browser                            # prints http://127.0.0.1:6901
+HORIZON_PASSWORD='secret' ./horizon-toolbox.sh browser  # same, with a login (user: your user name)
+./horizon-toolbox.sh vpn ~/path/to/vpn.config           # in a terminal: interactive, keep it open
+./horizon-toolbox.sh stop
+```
+
+- **Login is up to you.** With `HORIZON_PASSWORD` set, the page asks for your user name and that password. Without it there is no login, and anyone on this machine who can reach `127.0.0.1` can use the session, including your unlocked smart card. The script warns when it starts that way. The password is given to the container on stdin, so it shows neither in `ps` nor in `podman inspect`; set it again on every start.
+- **Only this machine.** The page is published on `127.0.0.1:${HORIZON_PORT:-6901}`. Inside the container a firewall rule (nftables) accepts the port only from the host, so other containers on the podman network, or anything routed to it, can't reach the page directly.
+- **Settings** live in `HORIZON_HOME` (default `~/.local/share/horizon-toolbox`), mounted as your home in the container. They are separate from the settings `start` uses (your real home).
+- **In the tab:** the server selector and other windows are normal windows. Remote desktops open full screen (`horizon-client --desktopSize=full`), so the remote desktop resizes with the browser tab. In a window mode ("Window - Large" etc.) Horizon keeps the remote desktop at its starting size. If the Horizon client exits, it starts again after 2 seconds; if the display server dies, the whole session restarts.
+- **Works:** clipboard both ways (browser clipboard permission), resizing with the browser window. **Doesn't:** audio, microphone, webcam, multiple monitors, other devices.
+- **Keyboard:** keys follow the browser's layout.
+- **Smart card:** the reader is plugged into this machine, as in the other modes.
+- **VPN config:** `vpn` copies the file into the container (root-only). Paths inside it, such as certificate files, must exist in the container.
+- `browser` and `start` use the same container name: stop one before starting the other. `client` refuses to run in browser mode.
+
+## Run with podman directly (no script)
+
+What `horizon-toolbox.sh` does, as plain commands, for when you want to see or change each step. Rootful podman throughout (pppd needs `/dev/ppp`), and the image must be in the rootful store (see [Build](#build)). Run these in **bash** (zsh treats the `#` comments inside the array as arguments unless `interactivecomments` is set), as your own user, not in a root shell: `$HOME`, `id` and `$(hostname)` must be yours.
+
+**1. Start the container.** These options are the same for both modes:
+
+```bash
+COMMON=(
+  --cap-add NET_ADMIN --device /dev/ppp                # VPN (pppd), in the container's own network namespace
+  --device-cgroup-rule 'c 189:* rmw'                   # USB devices, incl. a reader plugged in later
+  -v /dev/bus/usb:/dev/bus/usb -v /run/udev:/run/udev:ro
+  --security-opt label=disable                         # SELinux hosts
+)
+```
+
+Then add the options for one of the two modes.
+
+Browser mode:
+
+```bash
+mkdir -p ~/.local/share/horizon-toolbox                # settings; create it as you, not via sudo
+sudo podman run -d --rm --name horizon-toolbox "${COMMON[@]}" \
+  --label horizon.mode=browser \
+  -p 127.0.0.1:6901:6901 \
+  -v ~/.local/share/horizon-toolbox:"$HOME" \
+  localhost/horizon-client-toolbox
+```
+
+Desktop mode (Horizon draws on your display; run this from a terminal in your desktop session):
+
+```bash
+sudo podman run -d --rm --name horizon-toolbox "${COMMON[@]}" \
+  --hostname "$(hostname)" --ipc=host \
+  --tmpfs /tmp -v /tmp/.X11-unix:/tmp/.X11-unix:ro \
+  -v "$XAUTHORITY":/run/horizon/Xauthority:ro \
+  -v "$HOME:$HOME" \
+  localhost/horizon-client-toolbox
+```
+
+The X socket directory **must** be mounted `:ro`; see [Good to know](#good-to-know). On GNOME, `XAUTHORITY` is usually `/run/user/$(id -u)/.mutter-Xwaylandauth.*`. If `XAUTHORITY` is empty (for example niri with xwayland-satellite, which needs no cookie), leave out the `-v "$XAUTHORITY"…` line here and `-e XAUTHORITY=…` in step 3b.
+
+**2. Create your user in the container** (both modes). It has your UID, and it goes in `wheel`, because the image's polkit rule gives `wheel` smart-card access:
+
+```bash
+sudo podman exec horizon-toolbox sh -c "
+  getent group $(id -g) >/dev/null || groupadd -g $(id -g) $(id -un)
+  useradd -M -u $(id -u) -g $(id -g) -G wheel -d '$HOME' $(id -un)"
+```
+
+**3a. Browser mode: firewall, login, start.**
+
+```bash
+# Accept port 6901 only from the host (podman's gateway), not from other containers on the bridge:
+GW=$(sudo podman inspect -f '{{.NetworkSettings.Gateway}}' horizon-toolbox)
+sudo podman exec -i horizon-toolbox nft -f - <<EOF
+table inet horizon {
+    chain input {
+        type filter hook input priority 0
+        tcp dport 6901 ip saddr $GW accept
+        tcp dport 6901 drop
+    }
+}
+EOF
+
+# Optional login (user: your user name). Skip these three lines for no login, and delete an old
+# ~/.local/share/horizon-toolbox/.kasmpasswd, or the old password stays in force.
+read -rsp 'Page password: ' PW; echo
+printf '%s\n%s\n' "$PW" "$PW" | sudo podman exec -i --user "$(id -un)" -e HOME="$HOME" horizon-toolbox kasmvncpasswd -u "$(id -un)" -w
+unset PW
+
+sudo podman exec horizon-toolbox systemctl start "horizon-browser@$(id -un)"
+```
+
+Then open `http://127.0.0.1:6901`.
+
+**3b. Desktop mode: run Horizon** (in the foreground; closing it ends the command):
+
+```bash
+sudo podman exec -it --user "$(id -un)" -w "$HOME" \
+  -e DISPLAY="$DISPLAY" -e HOME="$HOME" -e XAUTHORITY=/run/horizon/Xauthority \
+  horizon-toolbox horizon-client
+```
+
+Always run `horizon-client`, not `/usr/bin/horizon-client`: the wrapper preloads the compatibility shim.
+
+**4. VPN** (both modes; interactive, keep the terminal open):
+
+```bash
+sudo podman exec -i horizon-toolbox sh -c 'umask 077; cat > /run/vpn.config' < ~/path/to/vpn.config
+sudo podman exec -it horizon-toolbox openfortivpn -c /run/vpn.config
+```
+
+**5. Stop:** `sudo podman stop horizon-toolbox`. `--rm` removes the container; your settings stay on the host.
 
 ## Good to know
 
@@ -83,6 +201,7 @@ Docker is not supported as written: the script relies on podman's systemd mode.
 - **Harmless console noise under distrobox:** `/nix/store/… failed to load` (or similar host paths) and `Could not load a pixbuf` come from host GTK settings distrobox passes in.
 - **Modifier keys:** the shim stops Horizon from changing the X modifier map. If Caps Lock or Num Lock behave oddly in a remote session, this is the first suspect.
 - **Not yet confirmed:** a full VPN and remote-session run through `horizon-toolbox.sh`, and any session on the Bazzite host (only start-up and display access were checked there). Distrobox on NixOS is confirmed end to end, smart card included.
+- **Browser mode, confirmed by hand:** smart-card login to a remote desktop, and the remote desktop resizing with the tab in full screen. **Not yet confirmed:** clipboard in Chromium and Firefox, typing symbols in a non-US layout, and the VPN with the page open. Confirmed on NixOS (podman 5.8): the image check and the browser smoke test pass, the page connects in Firefox, and the session's user sees the smart-card reader and card. The commands in [Run with podman directly](#run-with-podman-directly-no-script) were run as written: browser mode end to end, and desktop mode up to an X connection on niri (xwayland-satellite).
 - **Never mount the host's `/tmp/.X11-unix` read-write into this image.** Its systemd clears that directory at boot, which deletes the host's X sockets until you log in again.
 
 ## Troubleshooting
