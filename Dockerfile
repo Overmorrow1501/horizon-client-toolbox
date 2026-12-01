@@ -13,6 +13,8 @@ LABEL maintainer="moro"
 LABEL version="0.0.1"
 # Update this URL as necessary
 ENV URL="https://download3.omnissa.com/software/CART26FQ4_LIN64_RPMPKG_2512.1/Omnissa-Horizon-Client-2512-8.17.1-22261155021.x64.rpm"
+## Browser mode: KasmVNC's own EL9 build (its perl deps come from CodeReady Builder)
+ENV KASMVNC_URL="https://github.com/kasmtech/KasmVNC/releases/download/v1.5.2/kasmvncserver_oracle_9_1.5.2_x86_64.rpm"
 
 RUN dnf update -y && \
     dnf install -y oracle-epel-release-el9  && \
@@ -22,6 +24,7 @@ RUN dnf update -y && \
         ccid openssl-libs openfortivpn wireguard-tools bash-completion openssh-clients && \
     dnf remove -y openssh-server && \
     dnf install -y $URL && \
+    dnf install -y --enablerepo=ol9_codeready_builder $KASMVNC_URL openbox xorg-x11-utils xdotool && \
     echo 'excludepkgs=opensc' >> /etc/dnf/dnf.conf \
     && dnf clean all && rm -rf /var/cache/dnf
 
@@ -71,6 +74,24 @@ RUN cat << EOF > /etc/polkit-1/rules.d/00-test.rules
     }
     });
 EOF
+
+## Browser mode (horizon-toolbox.sh browser): Xvnc is the display and serves the web client on port 6901. The unit is
+## not enabled, so distrobox --init and `start` never run it. No ~/.kasmpasswd = no login (the script writes one only
+## when HORIZON_PASSWORD is set). -publicIP stops Xvnc from querying the internet for this host's address.
+RUN printf '%s\n' '#!/bin/sh' \
+    '[ -f "$HOME/.kasmpasswd" ] || noauth=-DisableBasicAuth' \
+    'Xvnc :1 -interface 0.0.0.0 -websocketPort 6901 -httpd /usr/share/kasmvnc/www -sslOnly 0 -SecurityTypes None \' \
+    '    -rfbport 0 -publicIP 127.0.0.1 $noauth &' \
+    'export DISPLAY=:1' \
+    'until xprop -root >/dev/null 2>&1; do sleep 0.2; done' \
+    'openbox &' \
+    'while :; do horizon-client; sleep 2; done' > /usr/local/bin/horizon-session \
+    && chmod 755 /usr/local/bin/horizon-session \
+    && printf '%s\n' '[Unit]' 'Description=Horizon client in the browser for %i' \
+       '[Service]' 'User=%i' 'WorkingDirectory=~' 'ExecStart=/usr/local/bin/horizon-session' 'Restart=on-failure' \
+       > /etc/systemd/system/horizon-browser@.service \
+    && sed -i 's|</applications>|<application class="Horizon-client" type="normal"><maximized>yes</maximized><decor>no</decor></application>\n<application class="Horizon-client" title="Omnissa Horizon Client"><maximized>no</maximized><decor>yes</decor></application>\n</applications>|' /etc/xdg/openbox/rc.xml \
+    && grep -q 'class="Horizon-client"' /etc/xdg/openbox/rc.xml
 
 # Use systemd as command
 CMD [ "/usr/sbin/init" ]
