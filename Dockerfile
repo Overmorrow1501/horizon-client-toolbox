@@ -87,8 +87,9 @@ RUN printf '%s\n' '#!/bin/sh' \
     'export DISPLAY=:1' \
     'until xprop -root >/dev/null 2>&1; do kill -0 $xvnc 2>/dev/null || exit 1; sleep 0.2; done' \
     'openbox &' \
-    '# exit when Xvnc is gone, so systemd restarts the whole session' \
-    'while kill -0 $xvnc 2>/dev/null; do horizon-client; sleep 2; done' \
+    '# exit when Xvnc is gone, so systemd restarts the whole session. Full screen: in window modes Horizon keeps the' \
+    '# remote desktop at its start size; full screen follows the display, which follows the browser tab.' \
+    'while kill -0 $xvnc 2>/dev/null; do horizon-client --desktopSize=full; sleep 2; done' \
     'exit 1' > /usr/local/bin/horizon-session \
     && chmod 755 /usr/local/bin/horizon-session \
     && printf '%s\n' '[Unit]' 'Description=Horizon client in the browser for %i' \

@@ -34,6 +34,9 @@ for _ in $(seq 20); do [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0
 for _ in $(seq 20); do [[ $(wins) -gt 0 ]] && break; sleep 1; done
 [[ $(wins) -gt 0 ]] || fail "no horizon-client window after Xvnc restart"
 
+# browser mode opens desktops full screen: only then does Horizon resize the remote desktop with the tab
+cx pgrep -af /usr/lib/omnissa/horizon/bin/horizon-client | grep -q -- '--desktopSize=full' || fail "client not started with --desktopSize=full"
+
 # the relaunch loop itself must still be running
 [[ $(cx pgrep -c -f 'horizon-session') -ge 1 ]] || fail "horizon-session not running"
 [[ $(cx rpm -q opensc) == opensc-0.23.0-6.el9* ]] || fail "opensc pin lost"
