@@ -91,6 +91,19 @@ linuxserver.io images, so the image runs on any Linux host regardless of its des
 - Whether the XSetModifierMapping/keymap issue occurs on Xvnc (shim stays regardless, for distrobox mode).
 - Whether openfortivpn's routes break the `127.0.0.1` port publish (host→bridge→container path).
 
+### Spike findings (2026-12-01, artemis, throwaway container)
+- KasmVNC 1.5.2 needs perl deps from CodeReady Builder: `dnf install --enablerepo=ol9_codeready_builder openbox $KASMVNC_URL`
+  (342 packages, +329 MB). Without it: `nothing provides perl-DateTime-TimeZone / perl-Switch / perl-YAML-Tiny`.
+- Direct `Xvnc` works (no `vncserver`, no yaml, no certs needed):
+  `Xvnc :1 -interface 0.0.0.0 -websocketPort 6901 -httpd /usr/share/kasmvnc/www -sslOnly 0 -SecurityTypes None -rfbport 0 -publicIP 127.0.0.1`
+  plus `-DisableBasicAuth` for no login → `curl` 200. Without it and with `~/.kasmpasswd`: 401 no creds, 200 with
+  `test:p a$s"w` (password piped on stdin: `printf '%s\n%s\n' "$pw" "$pw" | kasmvncpasswd -u USER -w`).
+- Without `-publicIP` Xvnc queries the internet for the host's public IP at start (ICE/UDP): always pass `-publicIP 127.0.0.1`.
+- Launcher window: `WM_CLASS "horizon-client", "Horizon-client"`, title "Omnissa Horizon Client", normal, not maximized;
+  renders fine (screenshot). Session window class not observable without a VDI → openbox rule by class + type, verified
+  manually in Task 5.
+- `xprop` comes from `xorg-x11-utils`, `xdotool` from EPEL.
+
 ## Implementation steps
 1. Copy repo to artemis (`rsync -e "ssh -i /workspace/DONOTCOMMIT/id_rsa" … moro@artemis:~/horizon-client-toolbox-dev/`).
 2. Spike in a throwaway container from the current image: install KasmVNC + openbox, run Xvnc, check auth flag,
