@@ -1,6 +1,6 @@
 # horizon-client-toolbox
 
-A container for working on a remote Omnissa Horizon desktop from any Linux host. It bundles the Horizon client, a FortiGate SSL VPN client and smart-card support, so the host needs nothing but podman, and distrobox if you use that.
+A container for working on a remote Omnissa Horizon desktop from any Linux host. It bundles the Horizon client, a FortiGate SSL VPN client and smart-card support, so the host needs nothing but podman, and distrobox if you use that. Horizon can draw on your desktop, or run on the container's own display and be used from a browser tab, so the host's desktop (GNOME, KDE, Wayland, X11, or none) doesn't matter.
 
 Based on Oracle Linux 9. Tested on GNOME on Wayland (Xwayland) on two hosts: NixOS with podman 5.8, and Fedora-based Bazzite with podman 6.1 and SELinux enforcing.
 
@@ -12,6 +12,7 @@ Based on Oracle Linux 9. Tested on GNOME on Wayland (Xwayland) on two hosts: Nix
 | FortiGate SSL VPN | `openfortivpn` | Needs a rootful container (pppd) |
 | WireGuard tools | `wireguard-tools` | Installed, not tested |
 | Smart card | `opensc` 0.23.0-6 (pinned), `pcsc-lite`, `ccid` | pcscd runs under the container's systemd |
+| Browser display | KasmVNC 1.5.2 (`oracle_9` RPM), openbox | Only used by `horizon-toolbox.sh browser` |
 | Misc | `openssh-clients`, `usbutils`, `bash-completion`, `sudo` | |
 
 The VPN runs in the container's own network namespace. It routes only the container's traffic, not the host's.
@@ -31,6 +32,8 @@ podman save localhost/horizon-client-toolbox | sudo podman load   # rootful podm
 ```
 
 The build fails if Horizon's C++ or OpenSSL libraries stop resolving, so a broken image is never produced silently. Pushes to `main` also build and publish `overmorrow1501/horizon-client-toolbox:latest` via GitHub Actions.
+
+After a build, `tests/image-check.sh` (the browser session inside the image) and `tests/browser-smoke.sh` (`horizon-toolbox.sh browser` end to end) check browser mode. Both use `sudo podman` and the image in the rootful store.
 
 ## Run with distrobox
 
@@ -69,12 +72,33 @@ What it sets up:
 | Display | `/tmp/.X11-unix` mounted **read-only**, your Xauthority file, `--hostname` = host name (the X cookie is tied to it) |
 | Smart card | `/dev/bus/usb`, a cgroup rule for USB devices (readers plugged in later work too), `/run/udev` |
 | Audio | your PipeWire-Pulse socket, if present |
-| Files | your home directory at the same path (Horizon settings in `~/.omnissa`, the VPN config) |
+| Files | your home directory at the same path (Horizon settings in `~/.omnissa`) |
 | Your user | created in the container at start, in `wheel` (needed for smart-card access) |
 
 Environment overrides: `HORIZON_NAME` (container name, default `horizon-toolbox`), `HORIZON_IMAGE` (default `localhost/horizon-client-toolbox`), `PODMAN` (default `sudo podman`).
 
 Docker is not supported as written: the script relies on podman's systemd mode.
+
+## Run in a browser
+
+`horizon-toolbox.sh browser` starts the same container, but with its own display (KasmVNC). You use Horizon from a browser tab on the same machine, so nothing in the container needs the host's Wayland or X11.
+
+```bash
+./horizon-toolbox.sh browser                            # prints http://127.0.0.1:6901
+HORIZON_PASSWORD='secret' ./horizon-toolbox.sh browser  # same, with a login (user: your user name)
+./horizon-toolbox.sh vpn ~/path/to/vpn.config           # in a terminal: interactive, keep it open
+./horizon-toolbox.sh stop
+```
+
+- **Login is up to you.** With `HORIZON_PASSWORD` set, the page asks for your user name and that password. Without it there is no login, and anyone on this machine who can reach `127.0.0.1` can use the session, including your unlocked smart card. The script warns when it starts that way. The password is given to the container on stdin, so it shows neither in `ps` nor in `podman inspect`; set it again on every start.
+- **Only this machine.** The page is published on `127.0.0.1:${HORIZON_PORT:-6901}`, never on other addresses.
+- **Settings** live in `HORIZON_HOME` (default `~/.local/share/horizon-toolbox`), mounted as your home in the container. They are separate from the settings `start` uses (your real home).
+- **In the tab:** the server selector and other windows are normal windows; the remote-desktop window is maximized to the tab. If the Horizon client exits, it starts again after 2 seconds.
+- **Works:** clipboard both ways (browser clipboard permission), resizing with the browser window. **Doesn't:** audio, microphone, webcam, multiple monitors, other devices.
+- **Keyboard:** keys follow the browser's layout.
+- **Smart card:** the reader is plugged into this machine, as in the other modes.
+- **VPN config:** `vpn` copies the file into the container (root-only). Paths inside it, such as certificate files, must exist in the container.
+- `browser` and `start` use the same container name: stop one before starting the other. `client` refuses to run in browser mode.
 
 ## Good to know
 
