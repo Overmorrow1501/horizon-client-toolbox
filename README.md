@@ -91,9 +91,9 @@ HORIZON_PASSWORD='secret' ./horizon-toolbox.sh browser  # same, with a login (us
 ```
 
 - **Login is up to you.** With `HORIZON_PASSWORD` set, the page asks for your user name and that password. Without it there is no login, and anyone on this machine who can reach `127.0.0.1` can use the session, including your unlocked smart card. The script warns when it starts that way. The password is given to the container on stdin, so it shows neither in `ps` nor in `podman inspect`; set it again on every start.
-- **Only this machine.** The page is published on `127.0.0.1:${HORIZON_PORT:-6901}`, never on other addresses.
+- **Only this machine.** The page is published on `127.0.0.1:${HORIZON_PORT:-6901}`. Inside the container a firewall rule (nftables) accepts the port only from the host, so other containers on the podman network, or anything routed to it, can't reach the page directly.
 - **Settings** live in `HORIZON_HOME` (default `~/.local/share/horizon-toolbox`), mounted as your home in the container. They are separate from the settings `start` uses (your real home).
-- **In the tab:** the server selector and other windows are normal windows; the remote-desktop window is maximized to the tab. If the Horizon client exits, it starts again after 2 seconds.
+- **In the tab:** the server selector and other windows are normal windows; the remote-desktop window is maximized to the tab. If the Horizon client exits, it starts again after 2 seconds; if the display server dies, the whole session restarts.
 - **Works:** clipboard both ways (browser clipboard permission), resizing with the browser window. **Doesn't:** audio, microphone, webcam, multiple monitors, other devices.
 - **Keyboard:** keys follow the browser's layout.
 - **Smart card:** the reader is plugged into this machine, as in the other modes.

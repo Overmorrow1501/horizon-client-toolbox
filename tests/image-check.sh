@@ -26,6 +26,14 @@ sleep 1
 for _ in $(seq 15); do [[ $(wins) -gt 0 ]] && break; sleep 1; done
 [[ $(wins) -gt 0 ]] || fail "horizon-client not relaunched"
 
+# if Xvnc dies the unit restarts, instead of the loop spinning on a dead display
+cx pkill -x Xvnc
+sleep 3
+for _ in $(seq 20); do [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/" || true) == 200 ]] && break; sleep 1; done
+[[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/" || true) == 200 ]] || fail "page not back after Xvnc died"
+for _ in $(seq 20); do [[ $(wins) -gt 0 ]] && break; sleep 1; done
+[[ $(wins) -gt 0 ]] || fail "no horizon-client window after Xvnc restart"
+
 # the relaunch loop itself must still be running
 [[ $(cx pgrep -c -f 'horizon-session') -ge 1 ]] || fail "horizon-session not running"
 [[ $(cx rpm -q opensc) == opensc-0.23.0-6.el9* ]] || fail "opensc pin lost"

@@ -21,8 +21,14 @@ binds=$(sudo ss -ltnH "sport = :$HORIZON_PORT" | awk '{print $4}')
 [[ -n $binds ]] && ! grep -qv '^127\.0\.0\.1:' <<< "$binds" || fail "bound to: $binds"
 [[ $(stat -c %U "$HORIZON_HOME") == "$(id -un)" ]] || fail "settings dir not owned by $(id -un)"
 
+# other containers on the podman bridge can't reach the page directly
+ip=$(sudo podman inspect -f '{{.NetworkSettings.IPAddress}}' "$HORIZON_NAME")
+peer=$(sudo podman run --rm "${HORIZON_IMAGE:-localhost/horizon-client-toolbox}" curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$ip:6901/" || true)
+[[ $peer != 200 ]] || fail "page reachable from another container at $ip"
+
 # a second start fails cleanly
-! $T browser > /dev/null 2>&1 || fail "second browser start succeeded"
+! $T browser > "$TMP/out2" 2>&1 || fail "second browser start succeeded"
+grep -q 'already running' "$TMP/out2" || fail "second start: no clear error: $(cat "$TMP/out2")"
 [[ $(sudo podman ps -a --filter "name=^$HORIZON_NAME\$" -q | wc -l) == 1 ]] || fail "not exactly one container"
 
 # client refuses in browser mode
@@ -44,6 +50,10 @@ wait_code 401
 [[ $(code -u "$(id -un):$pw") == 200 ]] || fail "password rejected"
 ! sudo podman inspect "$HORIZON_NAME" | grep -qF "$pw" || fail "password in podman inspect"
 ps -eo args > "$TMP/ps"; ! grep -qF "$pw" "$TMP/ps" || fail "password in ps"
+# a failed second start leaves the running session's login alone
+! $T browser > /dev/null 2>&1 || fail "second browser start succeeded"
+[[ -f $HORIZON_HOME/.kasmpasswd ]] || fail "second start deleted the running session's password file"
+[[ $(code) == 401 && $(code -u "$(id -un):$pw") == 200 ]] || fail "login changed by a failed second start"
 $T stop > /dev/null; gone
 
 # password unset again: the saved password file must not keep the login on

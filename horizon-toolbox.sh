@@ -51,11 +51,28 @@ start() {
 browser() {
     local dir=${HORIZON_HOME:-$HOME/.local/share/horizon-toolbox} port=${HORIZON_PORT:-6901}
     local password=${HORIZON_PASSWORD:-}            # read here: sudo drops it from the environment
+    if "${PODMAN[@]}" container exists "$NAME"; then
+        local mode; mode=$("${PODMAN[@]}" inspect -f '{{index .Config.Labels "horizon.mode"}}' "$NAME")
+        echo "$NAME is already running (${mode:-display} mode): ./horizon-toolbox.sh stop first" >&2; exit 1
+    fi
     mkdir -p "$dir"                                 # as you, so sudo podman doesn't create it root-owned
     rm -f "$dir/.kasmpasswd"                        # login follows HORIZON_PASSWORD of this run, not an old one
     "${PODMAN[@]}" "${COMMON[@]}" --label horizon.mode=browser \
         -p "127.0.0.1:$port:6901" -v "$dir:$HOME" "$IMAGE" >/dev/null
     add_user
+    # Xvnc listens on the container's bridge address too: accept only the host (podman's gateway, which the
+    # 127.0.0.1 publish comes from), not other containers or anything routed to the bridge.
+    local gw; gw=$("${PODMAN[@]}" inspect -f '{{.NetworkSettings.Gateway}}' "$NAME")
+    [[ -n $gw ]] || { echo "no podman gateway for $NAME: refusing to open the page" >&2; "${PODMAN[@]}" stop "$NAME" >/dev/null; exit 1; }
+    "${PODMAN[@]}" exec -i "$NAME" nft -f - <<EOF
+table inet horizon {
+    chain input {
+        type filter hook input priority 0
+        tcp dport 6901 ip saddr $gw accept
+        tcp dport 6901 drop
+    }
+}
+EOF
     if [[ -n $password ]]; then
         # stdin only: never in argv (ps) or the container's env (podman inspect)
         printf '%s\n%s\n' "$password" "$password" |

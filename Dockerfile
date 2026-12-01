@@ -24,7 +24,7 @@ RUN dnf update -y && \
         ccid openssl-libs openfortivpn wireguard-tools bash-completion openssh-clients && \
     dnf remove -y openssh-server && \
     dnf install -y $URL && \
-    dnf install -y --enablerepo=ol9_codeready_builder $KASMVNC_URL openbox xorg-x11-utils xdotool && \
+    dnf install -y --enablerepo=ol9_codeready_builder $KASMVNC_URL openbox xorg-x11-utils xdotool nftables && \
     echo 'excludepkgs=opensc' >> /etc/dnf/dnf.conf \
     && dnf clean all && rm -rf /var/cache/dnf
 
@@ -80,15 +80,19 @@ EOF
 ## when HORIZON_PASSWORD is set). -publicIP stops Xvnc from querying the internet for this host's address.
 RUN printf '%s\n' '#!/bin/sh' \
     '[ -f "$HOME/.kasmpasswd" ] || noauth=-DisableBasicAuth' \
+    'rm -f /tmp/.X1-lock /tmp/.X11-unix/X1   # left behind if a previous Xvnc was killed; this unit owns :1' \
     'Xvnc :1 -interface 0.0.0.0 -websocketPort 6901 -httpd /usr/share/kasmvnc/www -sslOnly 0 -SecurityTypes None \' \
     '    -rfbport 0 -publicIP 127.0.0.1 $noauth &' \
+    'xvnc=$!' \
     'export DISPLAY=:1' \
-    'until xprop -root >/dev/null 2>&1; do sleep 0.2; done' \
+    'until xprop -root >/dev/null 2>&1; do kill -0 $xvnc 2>/dev/null || exit 1; sleep 0.2; done' \
     'openbox &' \
-    'while :; do horizon-client; sleep 2; done' > /usr/local/bin/horizon-session \
+    '# exit when Xvnc is gone, so systemd restarts the whole session' \
+    'while kill -0 $xvnc 2>/dev/null; do horizon-client; sleep 2; done' \
+    'exit 1' > /usr/local/bin/horizon-session \
     && chmod 755 /usr/local/bin/horizon-session \
     && printf '%s\n' '[Unit]' 'Description=Horizon client in the browser for %i' \
-       '[Service]' 'User=%i' 'WorkingDirectory=~' 'ExecStart=/usr/local/bin/horizon-session' 'Restart=on-failure' \
+       '[Service]' 'User=%i' 'WorkingDirectory=~' 'ExecStart=/usr/local/bin/horizon-session' 'Restart=on-failure' 'RestartSec=2' \
        > /etc/systemd/system/horizon-browser@.service \
     && sed -i 's|</applications>|<application class="Horizon-client" type="normal"><maximized>yes</maximized><decor>no</decor></application>\n<application class="Horizon-client" title="Omnissa Horizon Client"><maximized>no</maximized><decor>yes</decor></application>\n</applications>|' /etc/xdg/openbox/rc.xml \
     && grep -q 'class="Horizon-client"' /etc/xdg/openbox/rc.xml
