@@ -80,7 +80,7 @@
   - With `HORIZON_PASSWORD` unset, `browser` succeeds. `curl -so/dev/null -w '%{http_code}' 127.0.0.1:$PORT` → `200`. `sudo ss -ltnH "sport = :$PORT"` shows only `127.0.0.1`. `stat -c %U "$HORIZON_HOME"` → `$USER`.
   - Running `browser` again → non-zero exit, and still exactly one container.
   - `client` → exit 2.
-  - `vpn` with a dummy config → `/run/horizon/vpn.config` exists, mode 600. Only check the copy, not the connection: run with `HORIZON_VPN_DRYRUN=1`, or check the file with `podman exec`, whichever the implementation exposes. Do not add a flag just for this; prefer checking the file after a failed openfortivpn run.
+  - `vpn` with a dummy config (run with `</dev/null`; openfortivpn fails, exit ignored) → `podman exec … stat -c %a /run/horizon/vpn.config` → `600`.
   - `stop`. Then with `HORIZON_PASSWORD='p a$s"w'`: no creds → `401`; `-u "$USER:p a\$s\"w"` → `200`. `sudo podman inspect` and `ps aux` do not contain the password.
   - Use `HORIZON_NAME=horizon-smoke`, `HORIZON_HOME=$(mktemp -d)`, `HORIZON_PORT=16901`. `trap` stop + cleanup.
 - [ ] **Step 2:** Run it on artemis. Expected: FAIL at the first assertion (`browser` is an unknown command).
