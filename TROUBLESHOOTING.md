@@ -42,6 +42,7 @@ Commands below marked **(in container)** run inside it; the rest run on the host
 | "Untrusted connection" warning on connect | [Certificate warning](#untrusted-connection-warning) |
 | Browser mode: page doesn't load, black tab, or asks for a login you didn't expect | [Browser mode](#browser-mode) |
 | Browser mode: page stops working when the VPN comes up | [Browser mode](#browser-mode) |
+| Text copied in the VDI arrives as a single space, or the host clipboard stops updating | [Clipboard from the VDI](#text-copied-in-the-vdi-arrives-as-a-single-space) |
 
 ## `GLIBCXX_3.4.30 not found`
 
@@ -196,6 +197,59 @@ ls -t /tmp/omnissa-$USER/                                          # (in contain
 | Login asked although you didn't want one, or the password is forgotten | The login follows `HORIZON_PASSWORD` of the current start | `stop`, then `browser` with or without `HORIZON_PASSWORD` |
 | Black tab, a window flashes every 2 s | The client exits at once and the loop restarts it | Read the newest `horizon-client-*.log` and the journal above |
 | The page dies right after `vpn` connects | The VPN routes cover podman's bridge network (`10.88.0.0/16`), so replies to the published port go into the tunnel | `sudo podman exec NAME ip route`: a VPN route over `10.88.*` confirms it; give podman another subnet (`network.default_subnet` in `containers.conf`) |
+
+## Text copied in the VDI arrives as a single space
+
+Or the host clipboard stops updating from the VDI altogether, while host → VDI keeps working.
+
+**Cause.** The Horizon client claims the X `CLIPBOARD` selection *before* it has the text, and for
+roughly 300 ms answers requests with one byte, a space. It then fills in the real text **in place**,
+which generates no second ownership event, so a reader that probes once when the owner changes is
+never told to look again. Measured placeholder durations were 279–312 ms. The two readers fail
+differently:
+
+| Reader | Behaviour | Result |
+| --- | --- | --- |
+| `Xvnc` (KasmVNC, browser mode) | probes ~1 ms after the ownership change, never re-reads | always sends the space |
+| `xwayland-satellite` (client mode on Wayland) | fetches at ~5 ms, then usually re-polls every ~110 ms and picks up the real text at ~280 ms | intermittent; when the re-read doesn't happen the Wayland clipboard **latches** at the space and every later copy fails too |
+
+`horizon-clipboard-relay` is the fix: it waits for the content to settle and then claims the
+selection itself, so both readers get a fresh ownership change that carries the real text. Browser
+mode starts it from `horizon-session`; client mode starts it from `horizon-toolbox.sh client`.
+
+**Confirm.** The relay must be running, and the selection's owner tells you the rest:
+
+```bash
+# browser mode
+sudo podman exec NAME pgrep -af horizon-clipboard-relay            # expect exactly one process
+sudo podman cp tests/clipboard-lib.py NAME:/tmp/
+sudo podman cp tests/selinfo.py NAME:/tmp/
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 python3 /tmp/selinfo.py'
+# client mode: same, but against the host display the client was started with
+sudo podman exec NAME su - $USER -c "DISPLAY=$DISPLAY python3 /tmp/selinfo.py"
+```
+
+`selinfo.py` prints the owner window, its `WM_NAME` and the current text — so it prints your
+clipboard; don't paste its output anywhere. Read it as:
+
+| What it prints after a VDI copy | Meaning |
+| --- | --- |
+| `name=horizon-clipboard-relay` and the real text | working as intended |
+| `name=horizon-protocol len=1` | the relay isn't running, or isn't matching the owner name — check `pgrep`, then run it with `--verbose` |
+| `name=horizon-protocol` and the real text | the relay saw a non-text format and left the selection alone by design (`--verbose` says which) |
+
+If the relay is running and X holds the right text but the **host** clipboard still doesn't update
+in client mode, the Wayland bridge has latched. The only clearing event observed is restarting the
+Horizon session; restarting `xwayland-satellite` or logging out is the suspected reset. Note that
+the relay is designed to stop the latch from happening, and is not known to cure one already in
+place.
+
+> **Never leave `-DLP_Log=verbose` on `Xvnc`.** It writes clipboard contents *and every keystroke*
+> to the container journal — during diagnosis it captured a user name, a password and a full typing
+> sequence. Use it only to debug, remove it immediately afterwards, and treat any journal captured
+> while it was on as containing credentials: `journalctl --rotate --vacuum-time=1s`, or delete the
+> container. The image ships without it, and `tests/image-check.sh` fails if it ever appears in
+> `horizon-session`.
 
 ## Harmless messages
 
