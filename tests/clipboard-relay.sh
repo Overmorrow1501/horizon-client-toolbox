@@ -18,6 +18,12 @@ trap '"${P[@]}" rm -f -t 2 "$NAME" >/dev/null 2>&1 || true' EXIT
 cx() { "${P[@]}" exec "$NAME" "$@"; }
 on_display() { cx su - test -c "DISPLAY=:1 $*"; }
 
+# client mode starts exactly one relay against the host display. No X server needed for this part,
+# so it runs before the container is up.
+grep -q 'horizon-clipboard-relay' "$ROOT/horizon-toolbox.sh" || fail "client mode does not start the relay"
+grep -A3 'horizon-clipboard-relay' "$ROOT/horizon-toolbox.sh" | grep -q 'pgrep' ||
+    fail "no guard against starting a second relay"
+
 "${P[@]}" run -d --rm --name "$NAME" -p "127.0.0.1:$PORT:6901" "$IMAGE" >/dev/null
 sleep 3
 cx useradd -m -G wheel test

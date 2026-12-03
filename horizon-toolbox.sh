@@ -90,6 +90,12 @@ client() {
     local env=(-e "DISPLAY=$DISPLAY" -e "HOME=$HOME")
     "${PODMAN[@]}" exec "$NAME" test -e /run/horizon/Xauthority && env+=(-e XAUTHORITY=/run/horizon/Xauthority)
     "${PODMAN[@]}" exec "$NAME" test -S /run/horizon/pulse/native && env+=(-e PULSE_SERVER=unix:/run/horizon/pulse/native)
+    # VDI -> host clipboard. Browser mode gets this from horizon-session; client mode execs the
+    # client directly, so there is no session script to hook and the relay is started here, on the
+    # host display, with the same env the client gets. One per container: a second would fight the
+    # first for the selection.
+    "${PODMAN[@]}" exec "$NAME" pgrep -f horizon-clipboard-relay >/dev/null ||
+        "${PODMAN[@]}" exec -d --user "$USER_NAME" "${env[@]}" "$NAME" /usr/local/bin/horizon-clipboard-relay
     exec "${PODMAN[@]}" exec -it --user "$USER_NAME" -w "$HOME" "${env[@]}" "$NAME" /usr/local/bin/horizon-client "$@"
 }
 
