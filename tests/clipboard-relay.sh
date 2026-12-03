@@ -84,4 +84,12 @@ grep -q 'len=1' <<< "$info" || fail "a genuine single space was not published: $
 grep -q 'name=horizon-clipboard-relay' <<< "$info" || fail "a genuine single space was not republished by the relay: $info"
 wait
 
+# an owner advertising non-text formats is left completely alone
+on_display "python3 /tmp/fake-horizon-owner.py --text RICHTEST --placeholder-ms 300 --run-seconds 12 \
+            --targets TARGETS,TIMESTAMP,UTF8_STRING,STRING,image/png" &
+sleep 4
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'name=horizon-protocol' <<< "$info" || fail "relay hijacked a rich clipboard: $info"
+wait
+
 echo OK

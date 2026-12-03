@@ -49,6 +49,12 @@ XA_STRING = 31
 SERVED_TARGETS = ("TIMESTAMP", "TARGETS", "TEXT", "STRING", "UTF8_STRING")
 TEXT_SERVE = ("TEXT", "STRING", "UTF8_STRING")
 
+# Everything an owner may advertise and still count as plain text. An owner offering anything
+# outside this set is left alone entirely: claiming its selection would downgrade a rich
+# clipboard to plain text, and we would rather relay nothing than silently lose content.
+TEXT_TARGETS = {"TIMESTAMP", "TARGETS", "MULTIPLE", "TEXT", "STRING", "UTF8_STRING",
+                "COMPOUND_TEXT", "text/plain", "text/plain;charset=utf-8"}
+
 
 class XSelectionEvent(ctypes.Structure):
     _fields_ = [
@@ -378,6 +384,24 @@ class Relay(object):
         got = self.convert("UTF8_STRING", self.args.read_timeout_ms / 1000.0)
         return None if got is None else got[2]
 
+    def read_targets(self):
+        got = self.convert("TARGETS", self.args.read_timeout_ms / 1000.0)
+        if got is None:
+            return None
+        atype, afmt, raw = got
+        if atype != XA_ATOM or afmt != 32:
+            return None
+        n = len(raw) // ctypes.sizeof(c_long)
+        arr = (c_long * n).from_buffer_copy(raw[:n * ctypes.sizeof(c_long)])
+        return [self._atom_name(int(a)) for a in arr if a]
+
+    def text_only(self, targets):
+        """Plain text and nothing but: at least one of the two real text targets, and no format
+        we do not understand. Target names are format metadata, never clipboard content."""
+        if not ({"UTF8_STRING", "STRING"} & set(targets)):
+            return False
+        return all(t in TEXT_TARGETS for t in targets)
+
     # ---------- the settle rule ----------
 
     def settle(self, first):
@@ -440,6 +464,17 @@ class Relay(object):
         if not win or win == self.win:
             return
         if name != self.args.owner_name:
+            return
+        # The guard comes before any read of the content: a rich clipboard's data is never even
+        # fetched, and nothing about this owner is recorded, so a later plain-text selection from
+        # the same owner is still handled.
+        targets = self.read_targets()
+        if not targets:
+            self.log("owner did not answer TARGETS, leaving its selection alone")
+            return
+        if not self.text_only(targets):
+            self.log("owner advertises non-text formats (%s), leaving its selection alone",
+                     ",".join(sorted(t for t in targets if t not in TEXT_TARGETS)))
             return
         text = self.read_text()
         if text is None:
