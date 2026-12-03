@@ -235,8 +235,32 @@ clipboard; don't paste its output anywhere. Read it as:
 | What it prints after a VDI copy | Meaning |
 | --- | --- |
 | `name=horizon-clipboard-relay` and the real text | working as intended |
-| `name=horizon-protocol len=1` | the relay isn't running, or isn't matching the owner name — check `pgrep`, then run it with `--verbose` |
+| `name=horizon-protocol len=1` | the relay isn't running, or isn't matching the owner name — check `pgrep`, then run it with `--verbose` (below) |
 | `name=horizon-protocol` and the real text | the relay saw a non-text format and left the selection alone by design (`--verbose` says which) |
+
+**Watch it work, and tune it if your farm is slower.** The relay logs sizes, counts and timings —
+never contents — with `--verbose`:
+
+```bash
+sudo podman exec NAME pkill -f horizon-clipboard-relay
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --verbose'   # Ctrl-C to stop
+```
+
+`settled on N bytes after R reads in T ms` is the line to read. The relay decides a value has
+settled once it reads the same thing `--settle-reads` times running, so it watches for
+`(--settle-reads - 1) × --poll-ms` — 600 ms by default, against placeholders measured at
+279–312 ms. **If your deployment's placeholder lasts longer than that window, the relay will settle
+on the space and publish it**, and you will see `settled on 1 bytes` in the log right after a copy
+that had real text. Raise the window and restart the session:
+
+```bash
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --settle-reads 8 --verbose'
+```
+
+To make it permanent, add the flags to the `horizon-clipboard-relay &` line in
+`/usr/local/bin/horizon-session` (via the `Dockerfile`, so it survives container recreation).
+`--settle-cap-ms` (2 s) bounds the whole wait, so a hung owner degrades the relay rather than
+wedging it.
 
 If the relay is running and X holds the right text but the **host** clipboard still doesn't update
 in client mode, the Wayland bridge has latched. The only clearing event observed is restarting the

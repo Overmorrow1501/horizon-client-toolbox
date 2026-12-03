@@ -502,6 +502,15 @@ class Relay(object):
         if not win or win == self.win:
             return
         if name != self.args.owner_name:
+            # Someone else holds the clipboard now - the browser side publishing a host copy, say -
+            # so whatever we last put there is no longer on it. Forget it, or copying the same text
+            # again in the VDI would be suppressed as "already published" and never reach the host.
+            # Horizon echoing our own value back is NOT this case: that owner is --owner-name, so it
+            # still gets suppressed and there is no claim-and-drop loop.
+            if self.last_published is not None:
+                self.log("another owner took CLIPBOARD; the last published value is no longer there")
+                self.last_published = None
+                self.last_seen = None
             return
         # The guard comes before any read of the content: a rich clipboard's data is never even
         # fetched, and nothing about this owner is recorded, so a later plain-text selection from

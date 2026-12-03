@@ -161,6 +161,23 @@ info=$(on_display "python3 /tmp/selinfo.py")
 grep -q 'text=NEWVALUE' <<< "$info" || fail "stale value published after a rapid second copy: $info"
 wait
 
+# copying the same text again, after something else has owned the clipboard in between, must be
+# relayed again: "already published" stops being true the moment another owner takes the selection
+on_display "python3 /tmp/fake-horizon-owner.py --text REPEATME --placeholder-ms 300 --run-seconds 7" &
+sleep 4
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'name=horizon-clipboard-relay' <<< "$info" || fail "setup for the repeat-copy test: first copy was not relayed: $info"
+wait
+on_display "python3 /tmp/fake-horizon-owner.py --text HOSTSIDE --placeholder-ms 0 --run-seconds 5 --name some-other-client" &
+wait
+on_display "python3 /tmp/fake-horizon-owner.py --text REPEATME --placeholder-ms 300 --run-seconds 12" &
+sleep 4
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'name=horizon-clipboard-relay' <<< "$info" ||
+    fail "a repeat copy was suppressed after another owner held the clipboard, so it never reached the host: $info"
+grep -q 'text=REPEATME' <<< "$info" || fail "the repeat copy did not carry the text: $info"
+wait
+
 # Shipping anything that writes clipboard text to a log fails the whole task, so assert it rather
 # than trust it: --verbose was on for every section above, and every value relayed appears below.
 log=$(cx cat /tmp/relay.log)
