@@ -86,6 +86,14 @@ class XPropertyEvent(ctypes.Structure):
     ]
 
 
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int), ("display", c_void_p), ("resourceid", c_ulong), ("serial", c_ulong),
+        ("error_code", ctypes.c_ubyte), ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
 class XEvent(ctypes.Union):
     _fields_ = [
         ("type", c_int),
@@ -135,6 +143,23 @@ def _load_x11() -> ctypes.CDLL:
 
 X = _load_x11()
 
+# Record and ignore. Every window this relay talks to belongs to someone else - the selection
+# owner, or a reader part-way through an INCR transfer - and any of them may be destroyed between
+# two of our calls. Xlib's default handler answers that with exit(1), which would take the relay
+# down whenever a VDI session closed or a browser tab shut mid-paste.
+_ERRORS = {"count": 0, "last": (0, 0)}
+_ERROR_HANDLER_T = ctypes.CFUNCTYPE(c_int, c_void_p, POINTER(XErrorEvent))
+
+
+def _on_x_error(_d, e):
+    _ERRORS["count"] += 1
+    _ERRORS["last"] = (int(e.contents.error_code), int(e.contents.request_code))
+    return 0
+
+
+_ERROR_HANDLER = _ERROR_HANDLER_T(_on_x_error)   # must outlive the process, so keep the reference
+X.XSetErrorHandler(_ERROR_HANDLER)
+
 
 class Relay(object):
     def __init__(self, args):
@@ -160,8 +185,9 @@ class Relay(object):
         self.stored_time = 0          # the timestamp we claimed it with, for the TIMESTAMP target
         self.last_published = None    # never claim the same value twice (no ownership churn)
         self.last_seen = None         # last value seen from the owner, published or not
-        self.transfers = {}           # (requestor, property) -> [data, offset, type] for INCR out
+        self.transfers = {}           # (requestor, property) -> [data, offset, type, touched]
         self.oversize = 0
+        self.errors_logged = 0
 
     # ---------- logging: sizes, counts and timings only, never content ----------
 
@@ -280,7 +306,7 @@ class Relay(object):
                 X.XSelectInput(self.d, Window(req), c_long(PropertyChangeMask))
                 self._put_longs(req, prop, self.a["INCR"], [len(data)])
                 self._notify(req, sel, target, prop, when)
-                self.transfers[(req, prop)] = [data, 0, atype]
+                self.transfers[(req, prop)] = [data, 0, atype, time.monotonic()]
                 self.log("serving %d bytes by INCR", len(data))
                 return
             self._put_bytes(req, prop, atype, data)
@@ -293,14 +319,26 @@ class Relay(object):
         state = self.transfers.get((req, prop))
         if state is None:
             return
-        data, off, atype = state
+        data, off, atype = state[0], state[1], state[2]
         chunk = data[off:off + self.args.incr_chunk]
+        before = _ERRORS["count"]
         self._put_bytes(req, prop, atype, chunk)
         X.XFlush(self.d)
-        if not chunk:
+        if not chunk or _ERRORS["count"] != before:
             del self.transfers[(req, prop)]
         else:
             state[1] = off + len(chunk)
+            state[3] = time.monotonic()
+
+    def expire_transfers(self):
+        """A reader that walks away mid-INCR never deletes the property again, so its transfer
+        would sit here for the life of the session."""
+        cutoff = time.monotonic() - self.args.transfer_ttl_ms / 1000.0
+        stale = [k for k, v in self.transfers.items() if v[3] < cutoff]
+        for k in stale:
+            del self.transfers[k]
+        if stale:
+            self.log("dropped %d INCR transfer(s) abandoned by their reader", len(stale))
 
     # ---------- reading the current owner ----------
 
@@ -498,7 +536,12 @@ class Relay(object):
                  self.args.poll_ms, self.args.settle_reads, self.args.settle_cap_ms)
         while True:
             self.drain()
+            self.expire_transfers()
             self.evaluate()
+            if _ERRORS["count"] != self.errors_logged:
+                self.log("ignored %d X error(s), last code %d on request %d - a window we talk to "
+                         "went away", _ERRORS["count"] - self.errors_logged, *_ERRORS["last"])
+                self.errors_logged = _ERRORS["count"]
             time.sleep(self.poll)
 
 
@@ -519,6 +562,8 @@ def main(argv=None):
     ap.add_argument("--read-timeout-ms", type=int, default=2000)
     ap.add_argument("--incr-chunk", type=int, default=65536,
                     help="values larger than this are served with the INCR protocol")
+    ap.add_argument("--transfer-ttl-ms", type=int, default=30000,
+                    help="forget an INCR transfer whose reader has stopped collecting chunks")
     ap.add_argument("--verbose", action="store_true",
                     help="log byte counts and timings to stderr; never clipboard contents")
     args = ap.parse_args(argv)

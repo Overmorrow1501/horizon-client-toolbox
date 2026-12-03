@@ -26,10 +26,10 @@ cx systemctl start horizon-browser@test || fail "unit horizon-browser@test did n
 for _ in $(seq 30); do on_display xprop -root >/dev/null 2>&1 && break; sleep 1; done
 on_display xprop -root >/dev/null 2>&1 || fail "display :1 never came up"
 
-for f in clipboard-lib.py fake-horizon-owner.py selinfo.py; do
+for f in clipboard-lib.py fake-horizon-owner.py selinfo.py abandon-incr-reader.py; do
     "${P[@]}" cp "$HERE/$f" "$NAME:/tmp/$f"
+    cx chmod 644 "/tmp/$f"
 done
-cx chmod 644 /tmp/clipboard-lib.py /tmp/fake-horizon-owner.py /tmp/selinfo.py
 
 # The relay under test is always the repo's copy, never whatever the image happens to ship, and
 # never two at once: the image starts its own from horizon-session once Task 4 wires it in.
@@ -91,5 +91,79 @@ sleep 4
 info=$(on_display "python3 /tmp/selinfo.py")
 grep -q 'name=horizon-protocol' <<< "$info" || fail "relay hijacked a rich clipboard: $info"
 wait
+
+# once published, ownership is stable: the relay must not re-take its own selection. The host's
+# X -> Wayland bridge appears to degrade after repeated claim-and-drop cycles, so churn is a bug.
+on_display "python3 /tmp/fake-horizon-owner.py --text STABLE1 --placeholder-ms 300 --run-seconds 20" &
+sleep 4
+first=$(on_display "python3 /tmp/selinfo.py" | sed 's/ .*//')
+sleep 5
+second=$(on_display "python3 /tmp/selinfo.py" | sed 's/ .*//')
+[[ $first == "$second" ]] || fail "selection ownership is flapping: $first then $second"
+wait
+
+# an owner that is not horizon-protocol is never hijacked, and stays readable. This is the
+# testable half of "host -> VDI keeps working": browser-origin text is owned by Xvnc, and if the
+# relay took it, Horizon would read the relay's copy back instead of the host's.
+on_display "python3 /tmp/fake-horizon-owner.py --text BROWSERORIGIN --placeholder-ms 0 \
+            --run-seconds 12 --name some-other-client" &
+sleep 4
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'name=some-other-client' <<< "$info" || fail "relay hijacked a non-Horizon owner: $info"
+grep -q 'text=BROWSERORIGIN' <<< "$info" || fail "non-Horizon content no longer readable: $info"
+wait
+
+# PRIMARY is never touched
+pinfo=$(on_display "python3 /tmp/selinfo.py --selection PRIMARY")
+! grep -q 'name=horizon-clipboard-relay' <<< "$pinfo" || fail "relay took PRIMARY: $pinfo"
+
+# the owner dying while the relay is settling must not kill or wedge the relay
+on_display "python3 /tmp/fake-horizon-owner.py --text VANISH1 --placeholder-ms 5000 --run-seconds 1" &
+sleep 4
+on_display "python3 /tmp/fake-horizon-owner.py --text AFTERVANISH --placeholder-ms 300 --run-seconds 12" &
+sleep 4
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'text=AFTERVANISH' <<< "$info" || fail "relay did not recover after the owner vanished: $info"
+cx pgrep -f horizon-clipboard-relay > /dev/null || fail "relay died when the owner vanished"
+wait
+
+# owners appearing and vanishing in rapid succession: the window between reading the selection
+# owner and asking it anything is where a BadWindow lands, and Xlib's default handler exits
+for _ in $(seq 12); do
+    on_display "python3 /tmp/fake-horizon-owner.py --text CHURN --placeholder-ms 400 --run-seconds 0.15" || true
+done
+cx pgrep -f horizon-clipboard-relay > /dev/null || fail "relay died when owners vanished in quick succession"
+
+# a reader that abandons an INCR transfer leaves the relay writing to a destroyed window, which
+# is a BadWindow, which Xlib answers by terminating the process unless an error handler says not to
+on_display "python3 /tmp/fake-horizon-owner.py --text-file /tmp/big.txt --placeholder-ms 300 --run-seconds 20" &
+sleep 5
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'len=300000' <<< "$info" || fail "relay is not serving the large value to abandon: ${info:0:120}"
+for _ in $(seq 5); do on_display "python3 /tmp/abandon-incr-reader.py" || true; done
+cx pgrep -f horizon-clipboard-relay > /dev/null || fail "relay died when a reader abandoned an INCR transfer"
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'len=300000' <<< "$info" || fail "relay stopped serving after an abandoned INCR transfer: ${info:0:120}"
+wait
+
+# a second copy during the settle window wins; the older value must not be published
+on_display "python3 /tmp/fake-horizon-owner.py --text OLDVALUE --placeholder-ms 300 --run-seconds 3" &
+sleep 1
+on_display "python3 /tmp/fake-horizon-owner.py --text NEWVALUE --placeholder-ms 300 --run-seconds 12" &
+sleep 5
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'text=NEWVALUE' <<< "$info" || fail "stale value published after a rapid second copy: $info"
+wait
+
+# Shipping anything that writes clipboard text to a log fails the whole task, so assert it rather
+# than trust it: --verbose was on for every section above, and every value relayed appears below.
+log=$(cx cat /tmp/relay.log)
+for leaked in RELAYTEST1 STABLE1 AFTERVANISH NEWVALUE OLDVALUE BROWSERORIGIN RICHTEST LATEVALUE; do
+    ! grep -q "$leaked" <<< "$log" || fail "the relay logged clipboard text ($leaked)"
+done
+
+# and the error handler really is what kept the relay alive above, not luck
+grep -q 'ignored .* X error' <<< "$log" ||
+    fail "the relay never reported ignoring an X error, so the handler went unexercised"
 
 echo OK
