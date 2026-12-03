@@ -34,11 +34,24 @@ for _ in $(seq 20); do [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0
 for _ in $(seq 20); do [[ $(wins) -gt 0 ]] && break; sleep 1; done
 [[ $(wins) -gt 0 ]] || fail "no horizon-client window after Xvnc restart"
 
+# the relay must not survive its display: it is restarted with the session, not left talking to a
+# dead connection, and never left running twice over
+[[ $(cx pgrep -c -f horizon-clipboard-relay) == 1 ]] || fail "relay duplicated or missing after Xvnc restart: $(cx pgrep -c -f horizon-clipboard-relay)"
+
 # browser mode opens desktops full screen: only then does Horizon resize the remote desktop with the tab
 cx pgrep -af /usr/lib/omnissa/horizon/bin/horizon-client | grep -q -- '--desktopSize=full' || fail "client not started with --desktopSize=full"
 
 # the relaunch loop itself must still be running
 [[ $(cx pgrep -c -f 'horizon-session') -ge 1 ]] || fail "horizon-session not running"
+
+# the clipboard relay ships in the image and the session starts it. Note the `! ... || fail` shape:
+# under `set -euo pipefail` a bare failing command as the last statement of a line aborts the
+# script instead of reporting.
+cx test -x /usr/local/bin/horizon-clipboard-relay || fail "relay not installed or not executable"
+[[ $(cx pgrep -c -f horizon-clipboard-relay) -ge 1 ]] || fail "clipboard relay not running in the browser session"
+! cx grep -q 'DLP_Log' /usr/local/bin/horizon-session || fail "verbose DLP logging would ship"
+# pins the decision to leave middle-click paste alone: the flag stays absent, keeping its default of 0
+! cx grep -q 'SendPrimary' /usr/local/bin/horizon-session || fail "SendPrimary was changed"
 [[ $(cx rpm -q opensc) == opensc-0.23.0-6.el9* ]] || fail "opensc pin lost"
 cx grep -q -- '-publicIP' /usr/local/bin/horizon-session || fail "Xvnc would query the public IP"
 # openbox rule: the server selector stays a normal window (only the VDI session window is maximized)
