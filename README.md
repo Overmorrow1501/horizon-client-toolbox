@@ -204,6 +204,16 @@ sudo podman exec -it horizon-toolbox openfortivpn -c /run/vpn.config
 - **Modifier keys:** the shim stops Horizon from changing the X modifier map. If Caps Lock or Num Lock behave oddly in a remote session, this is the first suspect.
 - **Not yet confirmed:** a full VPN and remote-session run through `horizon-toolbox.sh`, and any session on the Bazzite host (only start-up and display access were checked there). Distrobox on NixOS is confirmed end to end, smart card included.
 - **Browser mode, confirmed by hand:** smart-card login to a remote desktop, and the remote desktop resizing with the tab in full screen. **Not yet confirmed:** clipboard in Chromium and Firefox end to end, typing symbols in a non-US layout, and the VPN with the page open. The clipboard's X11 half is covered by `tests/clipboard-relay.sh`, which reproduces Horizon's placeholder race without a VDI and asserts the relay settles and republishes; what that test cannot reach is the browser writing the result to the host clipboard. Confirmed on NixOS (podman 5.8): the image check and the browser smoke test pass, the page connects in Firefox, and the session's user sees the smart-card reader and card. The commands in [Run with podman directly](#run-with-podman-directly-no-script) were run as written: browser mode end to end, and desktop mode up to an X connection on niri (xwayland-satellite).
+- **Client mode on a Wayland host: VDI → host clipboard does not reach the host clipboard**, even
+  with the relay running, and this is a host-side limit rather than an image one. Horizon publishes
+  the clipboard to X only when its window loses focus, and `xwayland-satellite` only hands the
+  selection to Wayland while an X11 window holds focus — so clicking from the VDI straight into a
+  Wayland app drops the text. Measured against a live VDI on 2026-12-04 (niri 26.04, satellite
+  0.8.3). Clicking from the VDI into another **X11** window instead does deliver it. Details, the
+  confirmation table and the fix (upgrade `xwayland-satellite` past 0.8.3 — fixed upstream in
+  satellite's `main`, unreleased as of 0.8.3) are in
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#client-mode-on-wayland-the-host-clipboard-never-updates-even-with-the-relay-running).
+  Browser mode is unaffected.
 - **Never mount the host's `/tmp/.X11-unix` read-write into this image.** Its systemd clears that directory at boot, which deletes the host's X sockets until you log in again.
 
 ## Troubleshooting
