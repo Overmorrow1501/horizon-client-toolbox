@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Republish Horizon's X CLIPBOARD selection once its content has settled.
+
+The Omnissa Horizon Linux client claims the X CLIPBOARD selection *before* it has the text, and
+for ~300 ms answers conversions with a single space. It then fills in the real text in place, with
+no second SelectionSetOwner. Readers that probe once on the ownership change and never re-read are
+captured at the placeholder: Xvnc (KasmVNC) reads at ~1 ms and always delivers " ";
+xwayland-satellite reads at ~5 ms and only usually re-reads, latching at " " when it does not.
+
+This relay polls CLIPBOARD, and when a window named --owner-name holds it with changed plain-text
+content, re-reads until the value is stable and then claims the selection itself. Both readers
+then see a fresh ownership change from an ordinary X client, carrying the real text.
+
+Deliberately one standalone file with no imports beyond the standard library: it ships in the
+image, where python3 and libX11.so.6 are already present, so it adds no packages. The ctypes
+plumbing it shares with tests/clipboard-lib.py is duplicated on purpose.
+
+It never logs clipboard contents. Sizes, counts and timings only.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import os
+import sys
+import time
+from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_ubyte, c_ulong, c_void_p
+
+Atom = c_ulong
+Window = c_ulong
+
+PropertyNotify = 28
+SelectionClear = 29
+SelectionRequest = 30
+SelectionNotify = 31
+PropertyNewValue = 0
+PropertyDelete = 1
+PropertyChangeMask = 1 << 22
+PropModeReplace = 0
+PropModeAppend = 2
+
+XA_ATOM = 4
+XA_INTEGER = 19
+XA_STRING = 31
+
+# What we answer TARGETS with. MULTIPLE and COMPOUND_TEXT are deliberately absent: we do not
+# implement MULTIPLE, and COMPOUND_TEXT would require a legacy encoding we never produce.
+SERVED_TARGETS = ("TIMESTAMP", "TARGETS", "TEXT", "STRING", "UTF8_STRING")
+TEXT_SERVE = ("TEXT", "STRING", "UTF8_STRING")
+
+# Everything an owner may advertise and still count as plain text. An owner offering anything
+# outside this set is left alone entirely: claiming its selection would downgrade a rich
+# clipboard to plain text, and we would rather relay nothing than silently lose content.
+TEXT_TARGETS = {"TIMESTAMP", "TARGETS", "MULTIPLE", "TEXT", "STRING", "UTF8_STRING",
+                "COMPOUND_TEXT", "text/plain", "text/plain;charset=utf-8"}
+
+
+class XSelectionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+        ("requestor", Window), ("selection", Atom), ("target", Atom), ("property", Atom),
+        ("time", c_ulong),
+    ]
+
+
+class XSelectionRequestEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+        ("owner", Window), ("requestor", Window), ("selection", Atom), ("target", Atom),
+        ("property", Atom), ("time", c_ulong),
+    ]
+
+
+class XSelectionClearEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+        ("window", Window), ("selection", Atom), ("time", c_ulong),
+    ]
+
+
+class XPropertyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p),
+        ("window", Window), ("atom", Atom), ("time", c_ulong), ("state", c_int),
+    ]
+
+
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int), ("display", c_void_p), ("resourceid", c_ulong), ("serial", c_ulong),
+        ("error_code", ctypes.c_ubyte), ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", c_int),
+        ("xselection", XSelectionEvent),
+        ("xselectionrequest", XSelectionRequestEvent),
+        ("xselectionclear", XSelectionClearEvent),
+        ("xproperty", XPropertyEvent),
+        ("pad", c_long * 24),
+    ]
+
+
+def _load_x11() -> ctypes.CDLL:
+    lib = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    lib.XOpenDisplay.argtypes = [c_char_p]
+    lib.XOpenDisplay.restype = c_void_p
+    lib.XInternAtom.argtypes = [c_void_p, c_char_p, c_int]
+    lib.XInternAtom.restype = Atom
+    lib.XGetAtomName.argtypes = [c_void_p, Atom]
+    lib.XGetAtomName.restype = c_void_p
+    lib.XDefaultRootWindow.argtypes = [c_void_p]
+    lib.XDefaultRootWindow.restype = Window
+    lib.XCreateSimpleWindow.argtypes = [c_void_p, Window, c_int, c_int, c_int, c_int, c_int,
+                                        c_ulong, c_ulong]
+    lib.XCreateSimpleWindow.restype = Window
+    lib.XStoreName.argtypes = [c_void_p, Window, c_char_p]
+    lib.XFetchName.argtypes = [c_void_p, Window, POINTER(c_void_p)]
+    lib.XFetchName.restype = c_int
+    lib.XGetSelectionOwner.argtypes = [c_void_p, Atom]
+    lib.XGetSelectionOwner.restype = Window
+    lib.XSetSelectionOwner.argtypes = [c_void_p, Atom, Window, c_ulong]
+    lib.XConvertSelection.argtypes = [c_void_p, Atom, Atom, Atom, Window, c_ulong]
+    lib.XGetWindowProperty.argtypes = [c_void_p, Window, Atom, c_long, c_long, c_int, Atom,
+                                       POINTER(Atom), POINTER(c_int), POINTER(c_ulong),
+                                       POINTER(c_ulong), POINTER(POINTER(c_ubyte))]
+    lib.XGetWindowProperty.restype = c_int
+    lib.XChangeProperty.argtypes = [c_void_p, Window, Atom, Atom, c_int, c_int, c_void_p, c_int]
+    lib.XDeleteProperty.argtypes = [c_void_p, Window, Atom]
+    lib.XSelectInput.argtypes = [c_void_p, Window, c_long]
+    lib.XSendEvent.argtypes = [c_void_p, Window, c_int, c_long, POINTER(XEvent)]
+    lib.XNextEvent.argtypes = [c_void_p, POINTER(XEvent)]
+    lib.XPending.argtypes = [c_void_p]
+    lib.XPending.restype = c_int
+    lib.XFlush.argtypes = [c_void_p]
+    lib.XFree.argtypes = [c_void_p]
+    return lib
+
+
+X = _load_x11()
+
+# Record and ignore. Every window this relay talks to belongs to someone else - the selection
+# owner, or a reader part-way through an INCR transfer - and any of them may be destroyed between
+# two of our calls. Xlib's default handler answers that with exit(1), which would take the relay
+# down whenever a VDI session closed or a browser tab shut mid-paste.
+_ERRORS = {"count": 0, "last": (0, 0)}
+_ERROR_HANDLER_T = ctypes.CFUNCTYPE(c_int, c_void_p, POINTER(XErrorEvent))
+
+
+def _on_x_error(_d, e):
+    _ERRORS["count"] += 1
+    _ERRORS["last"] = (int(e.contents.error_code), int(e.contents.request_code))
+    return 0
+
+
+_ERROR_HANDLER = _ERROR_HANDLER_T(_on_x_error)   # must outlive the process, so keep the reference
+X.XSetErrorHandler(_ERROR_HANDLER)
+
+
+class Relay(object):
+    def __init__(self, args):
+        self.args = args
+        self.poll = args.poll_ms / 1000.0
+        d = X.XOpenDisplay(args.display.encode() if args.display else None)
+        if not d:
+            sys.stderr.write("horizon-clipboard-relay: cannot open display %r\n"
+                             % (args.display,))
+            raise SystemExit(2)
+        self.d = c_void_p(d)
+        self.a = {n: int(X.XInternAtom(self.d, n.encode(), 0))
+                  for n in ("CLIPBOARD", "TARGETS", "TIMESTAMP", "INCR", "UTF8_STRING", "TEXT",
+                            "STRING", "COMPOUND_TEXT", "MULTIPLE", "_RELAY_READ", "_RELAY_TIME")}
+        self.win = int(X.XCreateSimpleWindow(self.d, X.XDefaultRootWindow(self.d),
+                                             -10, -10, 1, 1, 0, 0, 0))
+        X.XStoreName(self.d, Window(self.win), b"horizon-clipboard-relay")
+        X.XSelectInput(self.d, Window(self.win), c_long(PropertyChangeMask))
+        X.XFlush(self.d)
+
+        self.owned = False            # we believe we hold CLIPBOARD
+        self.stored = None            # the bytes we serve while we hold it
+        self.stored_time = 0          # the timestamp we claimed it with, for the TIMESTAMP target
+        self.last_published = None    # never claim the same value twice (no ownership churn)
+        self.last_seen = None         # last value seen from the owner, published or not
+        self.transfers = {}           # (requestor, property) -> [data, offset, type, touched]
+        self.oversize = 0
+        self.errors_logged = 0
+
+    # ---------- logging: sizes, counts and timings only, never content ----------
+
+    def log(self, fmt, *a):
+        if self.args.verbose:
+            sys.stderr.write("[%s] horizon-clipboard-relay: %s\n"
+                             % (time.strftime("%H:%M:%S"), fmt % a))
+            sys.stderr.flush()
+
+    # ---------- property helpers ----------
+
+    def _get_prop(self, win, prop, delete=0, length=0):
+        atype, afmt = Atom(0), c_int(0)
+        nitems, after = c_ulong(0), c_ulong(0)
+        data = POINTER(c_ubyte)()
+        r = X.XGetWindowProperty(self.d, Window(win), Atom(prop), c_long(0), c_long(length),
+                                 c_int(delete), Atom(0), byref(atype), byref(afmt),
+                                 byref(nitems), byref(after), byref(data))
+        if r != 0:
+            return (0, 0, b"", 0)
+        try:
+            if not data or nitems.value == 0:
+                return (int(atype.value), int(afmt.value), b"", int(after.value))
+            width = 1 if afmt.value == 8 else (2 if afmt.value == 16 else ctypes.sizeof(c_long))
+            return (int(atype.value), int(afmt.value),
+                    ctypes.string_at(data, nitems.value * width), int(after.value))
+        finally:
+            if data:
+                X.XFree(data)
+
+    def _put_bytes(self, win, prop, atype, data):
+        buf = ctypes.create_string_buffer(data, max(1, len(data)))
+        X.XChangeProperty(self.d, Window(win), Atom(prop), Atom(atype), c_int(8),
+                          c_int(PropModeReplace), ctypes.cast(buf, c_void_p), c_int(len(data)))
+
+    def _put_longs(self, win, prop, atype, values):
+        arr = (c_long * max(1, len(values)))(*values)
+        X.XChangeProperty(self.d, Window(win), Atom(prop), Atom(atype), c_int(32),
+                          c_int(PropModeReplace), ctypes.cast(arr, c_void_p), c_int(len(values)))
+
+    def _atom_name(self, a):
+        p = X.XGetAtomName(self.d, Atom(a))
+        if not p:
+            return "?"
+        try:
+            return ctypes.cast(p, c_char_p).value.decode("utf-8", "replace")
+        finally:
+            X.XFree(p)
+
+    def server_time(self):
+        """A valid X timestamp, via the zero-length property append every ICCCM owner uses.
+        XSetSelectionOwner with CurrentTime would leave us unable to answer TIMESTAMP."""
+        X.XChangeProperty(self.d, Window(self.win), Atom(self.a["_RELAY_TIME"]), Atom(XA_STRING),
+                          c_int(8), c_int(PropModeAppend), None, c_int(0))
+        X.XFlush(self.d)
+        ev = XEvent()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if X.XPending(self.d):
+                X.XNextEvent(self.d, byref(ev))
+                if (ev.type == PropertyNotify and int(ev.xproperty.window) == self.win
+                        and int(ev.xproperty.atom) == self.a["_RELAY_TIME"]):
+                    return int(ev.xproperty.time)
+                self.handle(ev)
+                continue
+            time.sleep(0.002)
+        return 0
+
+    # ---------- serving the selection while we own it ----------
+
+    def handle(self, ev):
+        if ev.type == SelectionRequest:
+            self.serve(ev.xselectionrequest)
+        elif ev.type == SelectionClear:
+            if int(ev.xselectionclear.selection) == self.a["CLIPBOARD"]:
+                self.log("lost CLIPBOARD, forgetting the stored value")
+                self.owned = False
+                self.stored = None
+                self.transfers.clear()
+        elif ev.type == PropertyNotify and ev.xproperty.state == PropertyDelete:
+            self.next_chunk(int(ev.xproperty.window), int(ev.xproperty.atom))
+
+    def _notify(self, req, sel, target, prop, when):
+        out = XEvent()
+        out.xselection.type = SelectionNotify
+        out.xselection.display = self.d
+        out.xselection.requestor = Window(req)
+        out.xselection.selection = Atom(sel)
+        out.xselection.target = Atom(target)
+        out.xselection.property = Atom(prop)
+        out.xselection.time = c_ulong(when)
+        X.XSendEvent(self.d, Window(req), c_int(0), c_long(0), byref(out))
+        X.XFlush(self.d)
+
+    def serve(self, e):
+        req, sel = int(e.requestor), int(e.selection)
+        target, prop, when = int(e.target), int(e.property), int(e.time)
+        if prop == 0:
+            prop = target
+        if sel != self.a["CLIPBOARD"] or not self.owned or self.stored is None:
+            self._notify(req, sel, target, 0, when)
+            return
+        if target == self.a["TARGETS"]:
+            self._put_longs(req, prop, XA_ATOM,
+                            [int(X.XInternAtom(self.d, n.encode(), 0)) for n in SERVED_TARGETS])
+            self._notify(req, sel, target, prop, when)
+            return
+        if target == self.a["TIMESTAMP"]:
+            self._put_longs(req, prop, XA_INTEGER, [self.stored_time])
+            self._notify(req, sel, target, prop, when)
+            return
+        if self._atom_name(target) in TEXT_SERVE:
+            data = self.stored
+            atype = target if target == self.a["UTF8_STRING"] else XA_STRING
+            if len(data) > self.args.incr_chunk:
+                X.XSelectInput(self.d, Window(req), c_long(PropertyChangeMask))
+                self._put_longs(req, prop, self.a["INCR"], [len(data)])
+                self._notify(req, sel, target, prop, when)
+                self.transfers[(req, prop)] = [data, 0, atype, time.monotonic()]
+                self.log("serving %d bytes by INCR", len(data))
+                return
+            self._put_bytes(req, prop, atype, data)
+            self._notify(req, sel, target, prop, when)
+            self.log("served %d bytes", len(data))
+            return
+        self._notify(req, sel, target, 0, when)
+
+    def next_chunk(self, req, prop):
+        state = self.transfers.get((req, prop))
+        if state is None:
+            return
+        data, off, atype = state[0], state[1], state[2]
+        chunk = data[off:off + self.args.incr_chunk]
+        before = _ERRORS["count"]
+        self._put_bytes(req, prop, atype, chunk)
+        X.XFlush(self.d)
+        if not chunk or _ERRORS["count"] != before:
+            del self.transfers[(req, prop)]
+        else:
+            state[1] = off + len(chunk)
+            state[3] = time.monotonic()
+
+    def expire_transfers(self):
+        """A reader that walks away mid-INCR never deletes the property again, so its transfer
+        would sit here for the life of the session."""
+        cutoff = time.monotonic() - self.args.transfer_ttl_ms / 1000.0
+        stale = [k for k, v in self.transfers.items() if v[3] < cutoff]
+        for k in stale:
+            del self.transfers[k]
+        if stale:
+            self.log("dropped %d INCR transfer(s) abandoned by their reader", len(stale))
+
+    # ---------- reading the current owner ----------
+
+    def owner(self):
+        w = int(X.XGetSelectionOwner(self.d, Atom(self.a["CLIPBOARD"])))
+        if not w:
+            return (0, None)
+        p = c_void_p()
+        if X.XFetchName(self.d, Window(w), byref(p)) and p:
+            try:
+                return (w, ctypes.cast(p, c_char_p).value.decode("utf-8", "replace"))
+            finally:
+                X.XFree(p)
+        return (w, None)
+
+    def _await_notify(self, deadline):
+        ev = XEvent()
+        while time.monotonic() < deadline:
+            if X.XPending(self.d):
+                X.XNextEvent(self.d, byref(ev))
+                if (ev.type == SelectionNotify and int(ev.xselection.requestor) == self.win
+                        and int(ev.xselection.selection) == self.a["CLIPBOARD"]):
+                    return int(ev.xselection.property)
+                self.handle(ev)       # a reader may be asking us for the previous value
+                continue
+            time.sleep(0.002)
+        return None
+
+    def _read_incr(self, prop, deadline):
+        X.XDeleteProperty(self.d, Window(self.win), Atom(prop))
+        X.XFlush(self.d)
+        chunks, total = [], 0
+        ev = XEvent()
+        while time.monotonic() < deadline:
+            if X.XPending(self.d):
+                X.XNextEvent(self.d, byref(ev))
+                if (ev.type == PropertyNotify and int(ev.xproperty.window) == self.win
+                        and int(ev.xproperty.atom) == prop
+                        and ev.xproperty.state == PropertyNewValue):
+                    _, _, chunk, _ = self._get_prop(self.win, prop, delete=1, length=0x3FFFFFF)
+                    X.XFlush(self.d)
+                    if not chunk:
+                        return b"".join(chunks)
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > self.args.max_bytes:
+                        self.log("INCR transfer exceeded --max-bytes at %d, abandoning", total)
+                        return None
+                    continue
+                self.handle(ev)
+                continue
+            time.sleep(0.002)
+        return None
+
+    def convert(self, target, timeout):
+        """Convert CLIPBOARD to `target`; (type, format, bytes) or None if refused or timed out."""
+        prop = self.a["_RELAY_READ"]
+        X.XDeleteProperty(self.d, Window(self.win), Atom(prop))
+        X.XConvertSelection(self.d, Atom(self.a["CLIPBOARD"]),
+                            Atom(int(X.XInternAtom(self.d, target.encode(), 0))),
+                            Atom(prop), Window(self.win), c_ulong(0))
+        X.XFlush(self.d)
+        deadline = time.monotonic() + timeout
+        answered = self._await_notify(deadline)
+        if not answered:
+            return None
+        atype, _, _, after = self._get_prop(self.win, prop, length=0)
+        if atype == self.a["INCR"]:
+            raw = self._read_incr(prop, deadline + timeout)
+            return None if raw is None else (atype, 8, raw)
+        if after > self.args.max_bytes:
+            self.oversize += 1
+            self.log("refusing %d bytes, over --max-bytes (%d); count %d",
+                     after, self.args.max_bytes, self.oversize)
+            X.XDeleteProperty(self.d, Window(self.win), Atom(prop))
+            return None
+        atype, afmt, raw, _ = self._get_prop(self.win, prop, delete=1, length=(after >> 2) + 2)
+        return (atype, afmt, raw)
+
+    def read_text(self):
+        got = self.convert("UTF8_STRING", self.args.read_timeout_ms / 1000.0)
+        return None if got is None else got[2]
+
+    def read_targets(self):
+        got = self.convert("TARGETS", self.args.read_timeout_ms / 1000.0)
+        if got is None:
+            return None
+        atype, afmt, raw = got
+        if atype != XA_ATOM or afmt != 32:
+            return None
+        n = len(raw) // ctypes.sizeof(c_long)
+        arr = (c_long * n).from_buffer_copy(raw[:n * ctypes.sizeof(c_long)])
+        return [self._atom_name(int(a)) for a in arr if a]
+
+    def text_only(self, targets):
+        """Plain text and nothing but: at least one of the two real text targets, and no format
+        we do not understand. Target names are format metadata, never clipboard content."""
+        if not ({"UTF8_STRING", "STRING"} & set(targets)):
+            return False
+        return all(t in TEXT_TARGETS for t in targets)
+
+    # ---------- the settle rule ----------
+
+    def settle(self, first):
+        """Re-read until the value repeats --settle-reads times running, or --settle-cap-ms is up,
+        in which case the newest value read wins. No 300 ms sleep: the placeholder's duration is
+        one measurement on one farm and must not be baked in."""
+        value, repeats = first, 1
+        started = time.monotonic()
+        cap = self.args.settle_cap_ms / 1000.0
+        reads = 1
+        while repeats < self.args.settle_reads:
+            if time.monotonic() - started >= cap:
+                self.log("settle cap %d ms reached after %d reads, taking the newest value",
+                         self.args.settle_cap_ms, reads)
+                break
+            time.sleep(self.poll)
+            self.drain()
+            nxt = self.read_text()
+            reads += 1
+            if nxt is None:
+                self.log("owner stopped answering after %d reads, abandoning this round", reads)
+                return None
+            if nxt == value:
+                repeats += 1
+            else:
+                value, repeats = nxt, 1
+        self.log("settled on %d bytes after %d reads in %d ms",
+                 len(value), reads, int((time.monotonic() - started) * 1000))
+        return value
+
+    def publish(self, data):
+        if len(data) > self.args.max_bytes:
+            self.oversize += 1
+            self.log("not publishing %d bytes, over --max-bytes (%d); count %d",
+                     len(data), self.args.max_bytes, self.oversize)
+            return
+        self.stored_time = self.server_time()
+        self.stored = data
+        X.XSetSelectionOwner(self.d, Atom(self.a["CLIPBOARD"]), Window(self.win),
+                             c_ulong(self.stored_time))
+        X.XFlush(self.d)
+        if int(X.XGetSelectionOwner(self.d, Atom(self.a["CLIPBOARD"]))) != self.win:
+            self.log("claim of CLIPBOARD did not stick")
+            self.stored = None
+            return
+        self.owned = True
+        self.last_published = data
+        self.log("published %d bytes", len(data))
+
+    # ---------- the loop ----------
+
+    def drain(self):
+        ev = XEvent()
+        while X.XPending(self.d):
+            X.XNextEvent(self.d, byref(ev))
+            self.handle(ev)
+
+    def evaluate(self):
+        win, name = self.owner()
+        if not win or win == self.win:
+            return
+        if name != self.args.owner_name:
+            # Someone else holds the clipboard now - the browser side publishing a host copy, say -
+            # so whatever we last put there is no longer on it. Forget it, or copying the same text
+            # again in the VDI would be suppressed as "already published" and never reach the host.
+            # Horizon echoing our own value back is NOT this case: that owner is --owner-name, so it
+            # still gets suppressed and there is no claim-and-drop loop.
+            if self.last_published is not None:
+                self.log("another owner took CLIPBOARD; the last published value is no longer there")
+                self.last_published = None
+                self.last_seen = None
+            return
+        # The guard comes before any read of the content: a rich clipboard's data is never even
+        # fetched, and nothing about this owner is recorded, so a later plain-text selection from
+        # the same owner is still handled.
+        targets = self.read_targets()
+        if not targets:
+            self.log("owner did not answer TARGETS, leaving its selection alone")
+            return
+        if not self.text_only(targets):
+            self.log("owner advertises non-text formats (%s), leaving its selection alone",
+                     ",".join(sorted(t for t in targets if t not in TEXT_TARGETS)))
+            return
+        text = self.read_text()
+        if text is None:
+            return
+        if text == self.last_published or text == self.last_seen:
+            return
+        self.last_seen = text
+        settled = self.settle(text)
+        if settled is None:
+            self.last_seen = None     # nothing was settled, so do not suppress a retry
+            return
+        self.last_seen = settled
+        if settled == self.last_published:
+            self.log("settled value already published, not re-claiming")
+            return
+        self.publish(settled)
+
+    def run(self):
+        self.log("watching CLIPBOARD on %s for owner %r, poll %d ms, settle %d reads, cap %d ms",
+                 self.args.display or os.environ.get("DISPLAY", ""), self.args.owner_name,
+                 self.args.poll_ms, self.args.settle_reads, self.args.settle_cap_ms)
+        while True:
+            self.drain()
+            self.expire_transfers()
+            self.evaluate()
+            if _ERRORS["count"] != self.errors_logged:
+                self.log("ignored %d X error(s), last code %d on request %d - a window we talk to "
+                         "went away", _ERRORS["count"] - self.errors_logged, *_ERRORS["last"])
+                self.errors_logged = _ERRORS["count"]
+            time.sleep(self.poll)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--display", default=os.environ.get("DISPLAY", ""))
+    ap.add_argument("--owner-name", default="horizon-protocol",
+                    help="only act on selections owned by a window with this WM_NAME; this is "
+                         "both the loop-avoidance and the farm-agnostic mechanism")
+    ap.add_argument("--poll-ms", type=int, default=200)
+    # The stability window is (settle-reads - 1) * poll-ms, and it has to outlast the owner's
+    # placeholder or the placeholder itself looks stable and gets published. 4 reads at 200 ms
+    # gives 600 ms, against placeholders measured at 279-312 ms. Nothing here is a sleep tuned
+    # to one farm's figure: raise either knob for a slower one, and the cap still bounds the wait.
+    ap.add_argument("--settle-reads", type=int, default=4)
+    ap.add_argument("--settle-cap-ms", type=int, default=2000)
+    ap.add_argument("--max-bytes", type=int, default=1048576)
+    ap.add_argument("--read-timeout-ms", type=int, default=2000)
+    ap.add_argument("--incr-chunk", type=int, default=65536,
+                    help="values larger than this are served with the INCR protocol")
+    ap.add_argument("--transfer-ttl-ms", type=int, default=30000,
+                    help="forget an INCR transfer whose reader has stopped collecting chunks")
+    ap.add_argument("--verbose", action="store_true",
+                    help="log byte counts and timings to stderr; never clipboard contents")
+    args = ap.parse_args(argv)
+    Relay(args).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

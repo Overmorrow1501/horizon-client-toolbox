@@ -42,6 +42,7 @@ Commands below marked **(in container)** run inside it; the rest run on the host
 | "Untrusted connection" warning on connect | [Certificate warning](#untrusted-connection-warning) |
 | Browser mode: page doesn't load, black tab, or asks for a login you didn't expect | [Browser mode](#browser-mode) |
 | Browser mode: page stops working when the VPN comes up | [Browser mode](#browser-mode) |
+| Text copied in the VDI arrives as a single space, or the host clipboard stops updating | [Clipboard from the VDI](#text-copied-in-the-vdi-arrives-as-a-single-space) |
 
 ## `GLIBCXX_3.4.30 not found`
 
@@ -196,6 +197,125 @@ ls -t /tmp/omnissa-$USER/                                          # (in contain
 | Login asked although you didn't want one, or the password is forgotten | The login follows `HORIZON_PASSWORD` of the current start | `stop`, then `browser` with or without `HORIZON_PASSWORD` |
 | Black tab, a window flashes every 2 s | The client exits at once and the loop restarts it | Read the newest `horizon-client-*.log` and the journal above |
 | The page dies right after `vpn` connects | The VPN routes cover podman's bridge network (`10.88.0.0/16`), so replies to the published port go into the tunnel | `sudo podman exec NAME ip route`: a VPN route over `10.88.*` confirms it; give podman another subnet (`network.default_subnet` in `containers.conf`) |
+
+## Text copied in the VDI arrives as a single space
+
+Or the host clipboard stops updating from the VDI altogether, while host → VDI keeps working.
+
+**Cause.** The Horizon client claims the X `CLIPBOARD` selection *before* it has the text, and for
+roughly 300 ms answers requests with one byte, a space. It then fills in the real text **in place**,
+which generates no second ownership event, so a reader that probes once when the owner changes is
+never told to look again. Measured placeholder durations were 279–324 ms, over two sessions whose
+ranges did not overlap — treat the figure as deployment- and session-specific. The two readers fail
+differently:
+
+| Reader | Behaviour | Result |
+| --- | --- | --- |
+| `Xvnc` (KasmVNC, browser mode) | probes ~1 ms after the ownership change, never re-reads | always sends the space |
+| `xwayland-satellite` (client mode on Wayland) | offers the selection to Wayland *lazily*: it resolves the data from X at paste time rather than snapshotting it | the space only reaches you if you paste within ~320 ms of the copy. Client mode's real failure is the focus gate below, not the placeholder |
+
+`horizon-clipboard-relay` is the fix: it waits for the content to settle and then claims the
+selection itself, so both readers get a fresh ownership change that carries the real text. Browser
+mode starts it from `horizon-session`; client mode starts it from `horizon-toolbox.sh client`.
+
+**Confirm.** The relay must be running, and the selection's owner tells you the rest:
+
+```bash
+# browser mode
+sudo podman exec NAME pgrep -af horizon-clipboard-relay            # expect exactly one process
+sudo podman cp tests/clipboard-lib.py NAME:/tmp/
+sudo podman cp tests/selinfo.py NAME:/tmp/
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 python3 /tmp/selinfo.py'
+# client mode: same, but against the host display the client was started with
+sudo podman exec NAME su - $USER -c "DISPLAY=$DISPLAY python3 /tmp/selinfo.py"
+```
+
+`selinfo.py` prints the owner window, its `WM_NAME` and the current text — so it prints your
+clipboard; don't paste its output anywhere. Read it as:
+
+| What it prints after a VDI copy | Meaning |
+| --- | --- |
+| `name=horizon-clipboard-relay` and the real text | working as intended |
+| `name=horizon-protocol len=1` | the relay isn't running, or isn't matching the owner name — check `pgrep`, then run it with `--verbose` (below) |
+| `name=horizon-protocol` and the real text | the relay saw a non-text format and left the selection alone by design (`--verbose` says which) |
+
+**Watch it work, and tune it if your farm is slower.** The relay logs sizes, counts and timings —
+never contents — with `--verbose`:
+
+```bash
+sudo podman exec NAME pkill -f horizon-clipboard-relay
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --verbose'   # Ctrl-C to stop
+```
+
+`settled on N bytes after R reads in T ms` is the line to read. The relay decides a value has
+settled once it reads the same thing `--settle-reads` times running, so it watches for
+`(--settle-reads - 1) × --poll-ms` — 600 ms by default, against placeholders measured at
+279–324 ms. That margin is thinner than it looks: the two measurement sessions did not overlap
+(279–312 ms, then 320–324 ms on the same deployment a day later), so the duration moves. **If your
+deployment's placeholder lasts longer than the window, the relay will settle on the space and
+publish it**, and you will see `settled on 1 bytes` in the log right after a copy that had real
+text. Raise the window and restart the session:
+
+```bash
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --settle-reads 8 --verbose'
+```
+
+To make it permanent, add the flags to the `horizon-clipboard-relay &` line in
+`/usr/local/bin/horizon-session` (via the `Dockerfile`, so it survives container recreation).
+`--settle-cap-ms` (2 s) bounds the whole wait, so a hung owner degrades the relay rather than
+wedging it.
+
+### Client mode on Wayland: the host clipboard never updates, even with the relay running
+
+If the relay is running and X holds the right text but the **host** clipboard still doesn't update,
+this is not a latch and restarting the session will not fix it. It is X input focus. Two facts
+combine, both measured on 2026-12-04 against a live VDI (niri 26.04, `xwayland-satellite` 0.8.3):
+
+- The Horizon client publishes the guest clipboard to the X `CLIPBOARD` selection **when its window
+  loses focus**, not when you press Ctrl+C. Measured across four runs: every publish landed within
+  150 ms of focus leaving the VDI window, and nothing was published during ~4 minutes of cumulative
+  focused time.
+- `xwayland-satellite` can only hand the selection to Wayland while **an X11 window holds X input
+  focus**. With no X window focused it ignores a perfectly good X owner, mapped or unmapped.
+
+So clicking straight from the VDI into a native Wayland app publishes the text at the exact instant
+no X window is focused, and the bridge drops it. The clipboard is simply never offered to Wayland.
+
+**Confirm it** without any extra tooling, by changing only where focus goes:
+
+| Click from the VDI into… | Host clipboard |
+| --- | --- |
+| a native Wayland app (terminal, browser) | does not update |
+| another **X11** window — e.g. the Horizon client's own server-selector window | updates with the real text, and keeps working after focus moves on |
+
+If the second row works and the first doesn't, you have this problem and nothing else.
+Do not use `xprop -root _NET_ACTIVE_WINDOW` to check focus: under the satellite it goes stale and
+keeps reporting the last X window that had focus.
+
+**Fix: upgrade `xwayland-satellite` past 0.8.3.** This is a known upstream bug and it is already
+fixed in satellite's `main`, but not in any release yet. [PR #431][sat431] replaces the
+`wl_data_device` selection bridge with `ext-data-control-v1`, merged 2026-11-21; the newest release,
+0.8.3, is from 2026-09-24 and predates it. Upstream's root cause matches what is measured above:
+`wl_data_device.set_selection` requires a recent input-event serial, satellite's only serial comes
+from keyboard events on X11 surfaces, and without one the compositor silently skips the
+registration. `ext-data-control-v1` needs no serial and no focus — which is why `wl-copy`, which
+uses data-control, sets the clipboard here regardless of focus, and why niri advertising both
+`zwlr_data_control_manager_v1` and `ext_data_control_manager_v1` is enough for the fixed build.
+
+So: build satellite from `main` or wait for the release after 0.8.3. Nothing in this image needs to
+change. Until then, the X11-window route in the table above is the workaround.
+
+[sat431]: https://github.com/Supreeeme/xwayland-satellite/pull/431
+
+**Browser mode is unaffected** — there is no Wayland bridge in the container, and the relay is
+exactly what fixes the placeholder there.
+
+> **Never leave `-DLP_Log=verbose` on `Xvnc`.** It writes clipboard contents *and every keystroke*
+> to the container journal — during diagnosis it captured a user name, a password and a full typing
+> sequence. Use it only to debug, remove it immediately afterwards, and treat any journal captured
+> while it was on as containing credentials: `journalctl --rotate --vacuum-time=1s`, or delete the
+> container. The image ships without it, and `tests/image-check.sh` fails if it ever appears in
+> `horizon-session`.
 
 ## Harmless messages
 

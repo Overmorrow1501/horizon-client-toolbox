@@ -9,7 +9,7 @@ RUN dnf install -y gcc libX11-devel && mkdir -p /out && printf '%s\n' \
 
 ## Good Old stable release
 FROM oraclelinux:9
-LABEL maintainer="moro"
+LABEL maintainer="25981829+Overmorrow1501@users.noreply.github.com"
 LABEL version="0.0.1"
 # Update this URL as necessary
 ENV URL="https://download3.omnissa.com/software/CART26FQ4_LIN64_RPMPKG_2512.1/Omnissa-Horizon-Client-2512-8.17.1-22261155021.x64.rpm"
@@ -75,6 +75,13 @@ RUN cat << EOF > /etc/polkit-1/rules.d/00-test.rules
     });
 EOF
 
+## The clipboard relay. Horizon claims the X CLIPBOARD selection ~300 ms before it has the text, serving a single space
+## meanwhile and then filling in the real text in place with no second ownership event; Xvnc reads at +1 ms and never
+## re-reads, so the host gets the space. The relay waits for the content to settle and republishes it, which both Xvnc
+## and (in client mode) xwayland-satellite do forward. Unlike the other scripts here it is too large to write with
+## printf, so it lives in the repo and is copied in. Needs nothing new: python3 and libX11.so.6 are already installed.
+COPY horizon-clipboard-relay /usr/local/bin/horizon-clipboard-relay
+
 ## Browser mode (horizon-toolbox.sh browser): Xvnc is the display and serves the web client on port 6901. The unit is
 ## not enabled, so distrobox --init and `start` never run it. No ~/.kasmpasswd = no login (the script writes one only
 ## when HORIZON_PASSWORD is set). -publicIP stops Xvnc from querying the internet for this host's address.
@@ -87,11 +94,13 @@ RUN printf '%s\n' '#!/bin/sh' \
     'export DISPLAY=:1' \
     'until xprop -root >/dev/null 2>&1; do kill -0 $xvnc 2>/dev/null || exit 1; sleep 0.2; done' \
     'openbox &' \
+    '# VDI -> host clipboard: republish Horizon'"'"'s selection once it has settled. Dies with the session.' \
+    'horizon-clipboard-relay &' \
     '# exit when Xvnc is gone, so systemd restarts the whole session. Full screen: in window modes Horizon keeps the' \
     '# remote desktop at its start size; full screen follows the display, which follows the browser tab.' \
     'while kill -0 $xvnc 2>/dev/null; do horizon-client --desktopSize=full; sleep 2; done' \
     'exit 1' > /usr/local/bin/horizon-session \
-    && chmod 755 /usr/local/bin/horizon-session \
+    && chmod 755 /usr/local/bin/horizon-session /usr/local/bin/horizon-clipboard-relay \
     && printf '%s\n' '[Unit]' 'Description=Horizon client in the browser for %i' \
        '[Service]' 'User=%i' 'WorkingDirectory=~' 'ExecStart=/usr/local/bin/horizon-session' 'Restart=on-failure' 'RestartSec=2' \
        > /etc/systemd/system/horizon-browser@.service \

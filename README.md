@@ -13,6 +13,7 @@ Based on Oracle Linux 9. Desktop mode was tested on GNOME on Wayland (Xwayland) 
 | WireGuard tools | `wireguard-tools` | Installed, not tested |
 | Smart card | `opensc` 0.23.0-6 (pinned), `pcsc-lite`, `ccid` | pcscd runs under the container's systemd |
 | Browser display | KasmVNC 1.5.2 (`oracle_9` RPM), openbox | Only used by `horizon-toolbox.sh browser` |
+| Clipboard relay | `horizon-clipboard-relay` (python3 + libX11, no new packages) | Republishes Horizon's X selection once it has settled, so VDI → host copies carry the text instead of a placeholder space |
 | Misc | `openssh-clients`, `usbutils`, `bash-completion`, `sudo` | |
 
 The VPN runs in the container's own network namespace. It routes only the container's traffic, not the host's.
@@ -33,7 +34,7 @@ podman save localhost/horizon-client-toolbox | sudo podman load   # rootful podm
 
 The build fails if Horizon's C++ or OpenSSL libraries stop resolving, so a broken image is never produced silently. Pushes to `main` also build and publish `overmorrow1501/horizon-client-toolbox:latest` via GitHub Actions.
 
-After a build, `tests/image-check.sh` (the browser session inside the image) and `tests/browser-smoke.sh` (`horizon-toolbox.sh browser` end to end) check browser mode. Both use `sudo podman` and the image in the rootful store.
+After a build, `tests/image-check.sh` (the browser session inside the image), `tests/browser-smoke.sh` (`horizon-toolbox.sh browser` end to end) and `tests/clipboard-relay.sh` (the VDI → host clipboard, against a fake Horizon owner, so it needs no VDI, VPN or smart card) check browser mode. All use `sudo podman` and the image in the rootful store.
 
 ## Run with distrobox
 
@@ -94,7 +95,8 @@ HORIZON_PASSWORD='secret' ./horizon-toolbox.sh browser  # same, with a login (us
 - **Only this machine.** The page is published on `127.0.0.1:${HORIZON_PORT:-6901}`. Inside the container a firewall rule (nftables) accepts the port only from the host, so other containers on the podman network, or anything routed to it, can't reach the page directly.
 - **Settings** live in `HORIZON_HOME` (default `~/.local/share/horizon-toolbox`), mounted as your home in the container. They are separate from the settings `start` uses (your real home).
 - **In the tab:** the server selector and other windows are normal windows. Remote desktops open full screen (`horizon-client --desktopSize=full`), so the remote desktop resizes with the browser tab. In a window mode ("Window - Large" etc.) Horizon keeps the remote desktop at its starting size. If the Horizon client exits, it starts again after 2 seconds; if the display server dies, the whole session restarts.
-- **Works:** clipboard both ways (browser clipboard permission), resizing with the browser window. **Doesn't:** audio, microphone, webcam, multiple monitors, other devices.
+- **Clipboard, both ways, but only with the tab focused.** **The tab has to be focused for the clipboard to sync**, besides having the browser's clipboard permission: Chromium refuses `navigator.clipboard.write()` from a document that isn't focused. That is normal browser behaviour, not something the container can work around, so copying in the VDI and clicking away before the tab has synced leaves the host clipboard unchanged. The VDI → host direction also needs `horizon-clipboard-relay` (started by `horizon-session`), because Horizon publishes its clipboard too late for KasmVNC to see it — if text arrives as a single space, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#text-copied-in-the-vdi-arrives-as-a-single-space).
+- **Works:** resizing with the browser window. **Doesn't:** audio, microphone, webcam, multiple monitors, other devices.
 - **Keyboard:** keys follow the browser's layout.
 - **Smart card:** the reader is plugged into this machine, as in the other modes.
 - **VPN config:** `vpn` copies the file into the container (root-only). Paths inside it, such as certificate files, must exist in the container.
@@ -201,7 +203,17 @@ sudo podman exec -it horizon-toolbox openfortivpn -c /run/vpn.config
 - **Harmless console noise under distrobox:** `/nix/store/… failed to load` (or similar host paths) and `Could not load a pixbuf` come from host GTK settings distrobox passes in.
 - **Modifier keys:** the shim stops Horizon from changing the X modifier map. If Caps Lock or Num Lock behave oddly in a remote session, this is the first suspect.
 - **Not yet confirmed:** a full VPN and remote-session run through `horizon-toolbox.sh`, and any session on the Bazzite host (only start-up and display access were checked there). Distrobox on NixOS is confirmed end to end, smart card included.
-- **Browser mode, confirmed by hand:** smart-card login to a remote desktop, and the remote desktop resizing with the tab in full screen. **Not yet confirmed:** clipboard in Chromium and Firefox, typing symbols in a non-US layout, and the VPN with the page open. Confirmed on NixOS (podman 5.8): the image check and the browser smoke test pass, the page connects in Firefox, and the session's user sees the smart-card reader and card. The commands in [Run with podman directly](#run-with-podman-directly-no-script) were run as written: browser mode end to end, and desktop mode up to an X connection on niri (xwayland-satellite).
+- **Browser mode, confirmed by hand:** smart-card login to a remote desktop, and the remote desktop resizing with the tab in full screen. **Not yet confirmed:** clipboard in Chromium and Firefox end to end, typing symbols in a non-US layout, and the VPN with the page open. The clipboard's X11 half is covered by `tests/clipboard-relay.sh`, which reproduces Horizon's placeholder race without a VDI and asserts the relay settles and republishes; what that test cannot reach is the browser writing the result to the host clipboard. Confirmed on NixOS (podman 5.8): the image check and the browser smoke test pass, the page connects in Firefox, and the session's user sees the smart-card reader and card. The commands in [Run with podman directly](#run-with-podman-directly-no-script) were run as written: browser mode end to end, and desktop mode up to an X connection on niri (xwayland-satellite).
+- **Client mode on a Wayland host: VDI → host clipboard does not reach the host clipboard**, even
+  with the relay running, and this is a host-side limit rather than an image one. Horizon publishes
+  the clipboard to X only when its window loses focus, and `xwayland-satellite` only hands the
+  selection to Wayland while an X11 window holds focus — so clicking from the VDI straight into a
+  Wayland app drops the text. Measured against a live VDI on 2026-12-04 (niri 26.04, satellite
+  0.8.3). Clicking from the VDI into another **X11** window instead does deliver it. Details, the
+  confirmation table and the fix (upgrade `xwayland-satellite` past 0.8.3 — fixed upstream in
+  satellite's `main`, unreleased as of 0.8.3) are in
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#client-mode-on-wayland-the-host-clipboard-never-updates-even-with-the-relay-running).
+  Browser mode is unaffected.
 - **Never mount the host's `/tmp/.X11-unix` read-write into this image.** Its systemd clears that directory at boot, which deletes the host's X sockets until you log in again.
 
 ## Troubleshooting
