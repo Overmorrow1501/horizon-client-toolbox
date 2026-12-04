@@ -205,7 +205,8 @@ Or the host clipboard stops updating from the VDI altogether, while host → VDI
 **Cause.** The Horizon client claims the X `CLIPBOARD` selection *before* it has the text, and for
 roughly 300 ms answers requests with one byte, a space. It then fills in the real text **in place**,
 which generates no second ownership event, so a reader that probes once when the owner changes is
-never told to look again. Measured placeholder durations were 279–312 ms. The two readers fail
+never told to look again. Measured placeholder durations were 279–324 ms, over two sessions whose
+ranges did not overlap — treat the figure as deployment- and session-specific. The two readers fail
 differently:
 
 | Reader | Behaviour | Result |
@@ -249,9 +250,11 @@ sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --verbos
 `settled on N bytes after R reads in T ms` is the line to read. The relay decides a value has
 settled once it reads the same thing `--settle-reads` times running, so it watches for
 `(--settle-reads - 1) × --poll-ms` — 600 ms by default, against placeholders measured at
-279–312 ms. **If your deployment's placeholder lasts longer than that window, the relay will settle
-on the space and publish it**, and you will see `settled on 1 bytes` in the log right after a copy
-that had real text. Raise the window and restart the session:
+279–324 ms. That margin is thinner than it looks: the two measurement sessions did not overlap
+(279–312 ms, then 320–324 ms on the same deployment a day later), so the duration moves. **If your
+deployment's placeholder lasts longer than the window, the relay will settle on the space and
+publish it**, and you will see `settled on 1 bytes` in the log right after a copy that had real
+text. Raise the window and restart the session:
 
 ```bash
 sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --settle-reads 8 --verbose'

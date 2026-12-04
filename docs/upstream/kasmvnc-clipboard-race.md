@@ -15,9 +15,9 @@ changes what it serves **in place** generates no second `SelectionSetOwner` even
 owner, `Xvnc` forwards the placeholder to the browser and no later copy ever corrects it.
 
 We hit this with Omnissa Horizon's Linux client, which claims `CLIPBOARD` before it has the text
-and answers conversions with a single space (`" "`, 1 byte) for roughly 300 ms before filling in
-the real value. The user's browser clipboard therefore receives one space for every copy made
-inside the remote desktop.
+and answers conversions with a single space (`" "`, 1 byte) for ~280-325 ms before filling in the
+real value. The user's browser clipboard therefore receives one space for every copy made inside
+the remote desktop.
 
 This is not specific to Horizon — it is a general consequence of reading a selection exactly once,
 at the earliest possible moment.
@@ -48,9 +48,17 @@ Requesting UTF8_STRING for CLIPBOARD selection   -> ok
 Sending text part of binary clipboard to clients (13 bytes)   <- "BASELINEXCLIP"
 ```
 
-Placeholder durations measured across seven copies on one farm: 279, 280, 285, 286, 296, 304 and
-312 ms. Treat the figure as unknown in general — it is one client on one deployment — but it is
-consistently far longer than the ~1 ms read.
+Placeholder durations, thirteen copies over two sessions against the same deployment:
+
+| Session | Copies | Durations (ms) |
+| --- | --- | --- |
+| 2026-12-03 | 7 | 279, 280, 285, 286, 296, 304, 312 |
+| 2026-12-04 | 6 | 320, 321, 321, 322, 324, 324 |
+
+Note that the two sets do not overlap: the second session sits entirely above the first, on the
+same client and the same deployment. So the duration is not a stable property to code against — it
+shifts between sessions, let alone between deployments. What is stable is the ratio: every one of
+these is more than 250 times the ~1 ms read. A fix must not assume any particular duration.
 
 Ruled out as explanations, for completeness: `SendCutText=1`, `AcceptCutText=1`,
 `DLP_ClipSendMax=0`, `DLP_ClipAcceptMax=0`, `DLP_ClipDelay=0`; the payload goes out as
@@ -86,10 +94,17 @@ Either would be sufficient:
    ownership change and send the value if it differs. Cheap, no protocol subtleties, and enough
    for every case we observed.
 
-For reference, `xwayland-satellite` on the same copies re-requests the data roughly every 110 ms
-and so usually recovers the real text at ~280 ms. That re-reading behaviour is what KasmVNC is
-missing — although in its case the recovery is unreliable, which argues for fix 1 over a fixed
-re-probe schedule.
+For reference, `xwayland-satellite` does not have this problem, and the reason is instructive: it
+hands Wayland an offer that is **lazy**, resolving the data from X at paste time rather than
+snapshotting it at the ownership change. We confirmed this directly — `wl-paste` returned `" "`
+and then the real text while the placeholder owner still held the selection, with no second
+ownership event in between. A reader that resolves late gets the right bytes for free, because a
+human pastes far later than 325 ms.
+
+That is the strongest argument for fix 1 over fix 2: the problem is not the length of the window
+but the decision to resolve the value at the earliest possible instant and cache it. Any fixed
+re-probe schedule is a guess at a duration that already moved by 45 ms between two sessions of the
+same deployment.
 
 ## Workaround in use
 
