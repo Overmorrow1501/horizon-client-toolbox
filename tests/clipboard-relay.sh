@@ -219,6 +219,16 @@ grep -q 'name=horizon-clipboard-relay' <<< "$info" ||
     fail "Horizon re-claimed the published value and the relay stayed silent, leaving the placeholder on the host: $info"
 wait
 
+# ...but only when Horizon served a placeholder first. If it re-claims and serves the real value at
+# once, Xvnc already forwarded the right text, and re-claiming would only be churn: relay claim,
+# Horizon claim, relay claim, each a clipboard flip on the host.
+on_display "python3 /tmp/fake-horizon-owner.py --text SAMEAGAIN --placeholder-ms 0 --run-seconds 8" &
+sleep 3
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'name=horizon-protocol' <<< "$info" ||
+    fail "the relay re-claimed a value Horizon already served correctly (ownership churn): $info"
+wait
+
 # Shipping anything that writes clipboard text to a log fails the whole task, so assert it rather
 # than trust it: --verbose was on for every section above, and every value relayed appears below.
 log=$(cx cat /tmp/relay.log)

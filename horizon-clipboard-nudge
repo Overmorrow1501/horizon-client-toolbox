@@ -154,7 +154,12 @@ class Nudge:
         X.XSync(self.d, 0)
         time.sleep(self.args.hold_ms / 1000.0)
         during = self.input_down()
-        X.XWarpPointer(self.d, 0, self.root, 0, 0, 0, 0, x, y)
+        # Put the pointer back only if it is still on the hole. VNC pointer events are absolute: if
+        # the user moved the mouse during the hold, Xvnc already has the new position, and warping
+        # back would jump the cursor to where it was 50 ms ago.
+        hx, hy, _, _ = self.pointer(self.root)
+        if (hx, hy) == (0, 0):
+            X.XWarpPointer(self.d, 0, self.root, 0, 0, 0, 0, x, y)
         X.XUnmapWindow(self.d, self.hole)
         X.XSync(self.d, 0)
         self.log("nudged input-during-hold=%s" % ("yes" if during else "no"))

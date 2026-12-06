@@ -183,7 +183,7 @@ class Relay(object):
         self.owned = False            # we believe we hold CLIPBOARD
         self.stored = None            # the bytes we serve while we hold it
         self.stored_time = 0          # the timestamp we claimed it with, for the TIMESTAMP target
-        self.last_published = None    # never claim the same value twice (no ownership churn)
+        self.last_published = None    # not re-claimed unless the owner served a placeholder first
         self.last_seen = None         # last value seen from the owner, published or not
         self.transfers = {}           # (requestor, property) -> [data, offset, type, touched]
         self.oversize = 0
@@ -267,11 +267,6 @@ class Relay(object):
                 self.owned = False
                 self.stored = None
                 self.transfers.clear()
-                # Whoever took it - Horizon included, which re-claims our own value after a grab
-                # release - is a new claim: Xvnc has already forwarded whatever they serve first (the
-                # placeholder), so the value must be republished even if it equals ours.
-                self.last_published = None
-                self.last_seen = None
         elif ev.type == PropertyNotify and ev.xproperty.state == PropertyDelete:
             self.next_chunk(int(ev.xproperty.window), int(ev.xproperty.atom))
 
@@ -520,8 +515,8 @@ class Relay(object):
             # Someone else holds the clipboard now - the browser side publishing a host copy, say -
             # so whatever we last put there is no longer on it. Forget it, or copying the same text
             # again in the VDI would be suppressed as "already published" and never reach the host.
-            # Horizon echoing our own value back is NOT this case: that owner is --owner-name, so it
-            # still gets suppressed and there is no claim-and-drop loop.
+            # Horizon echoing our own value back is NOT this case: that owner is --owner-name, and
+            # its echo is re-claimed only if it served a placeholder first (see the end of evaluate).
             if self.last_published is not None:
                 self.log("another owner took CLIPBOARD; the last published value is no longer there")
                 self.last_published = None
@@ -549,9 +544,14 @@ class Relay(object):
             self.last_seen = None     # nothing was settled, so do not suppress a retry
             return
         self.last_seen = settled
-        if settled == self.last_published:
+        if settled == self.last_published and settled == text:
+            # Horizon re-claimed our value and served it straight away: Xvnc already forwarded the
+            # right text, so claiming again would only be churn.
             self.log("settled value already published, not re-claiming")
             return
+        # A value we already published still goes out again if this round saw it change: Horizon
+        # re-claims our value after a grab release and serves its placeholder first, which Xvnc has
+        # just forwarded to the browser. Staying silent would leave the host holding a space.
         self.publish(settled)
 
     def run(self):

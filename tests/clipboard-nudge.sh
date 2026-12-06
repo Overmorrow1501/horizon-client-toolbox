@@ -92,6 +92,19 @@ sleep 1
 [[ $(leaves) == 0 ]] || fail "warped the pointer over a non-Horizon window"
 wait
 
+# the pointer is only put back if it is still where the nudge put it: if the user moved the mouse
+# during the hold, Xvnc already has the new absolute position, and warping back would jump the cursor
+cx pkill -f 'horizon-clipboard-nudge --verbose' >/dev/null 2>&1 || true
+"${P[@]}" exec -d "$NAME" su - test -c 'DISPLAY=:1 /tmp/horizon-clipboard-nudge --verbose --hold-ms 1500 >>/tmp/nudge.log 2>&1' >/dev/null
+sleep 1
+start_fake Horizon-client
+tap
+sleep 0.6
+on_display "xdotool mousemove 600 400"
+sleep 2
+[[ $(pos) == "x:600 y:400" ]] || fail "pointer warped back over a move made during the hold: $(pos)"
+wait
+
 # the log carries timestamps and yes/no only - never which key, never clipboard content
 ! cx grep -vE '^[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} (nudged input-during-hold=(yes|no)|skipped pointer-not-over-class|nudge: .*)$' /tmp/nudge.log ||
     fail "nudge log carries something other than timestamps and yes/no"
