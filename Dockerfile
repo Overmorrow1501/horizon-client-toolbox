@@ -87,6 +87,14 @@ COPY horizon-clipboard-relay /usr/local/bin/horizon-clipboard-relay
 ## nudge moves the :1 pointer off Horizon's window for 50 ms once input pauses, so every copy is published at once.
 COPY horizon-clipboard-nudge /usr/local/bin/horizon-clipboard-nudge
 
+## KasmVNC's page writes the server clipboard to the browser once; an unfocused tab refuses, the text is dropped, and the
+## next click in the tab sends the host clipboard up, overwriting the VDI's copy too. The patch keeps a refused write and
+## delivers it when the tab regains focus. Exact-string edits on the minified bundle: any anchor missing or doubled (a
+## KasmVNC upgrade) fails the build, as does a second bundle.
+COPY kasmvnc-clipboard-patch.py /tmp/kasmvnc-clipboard-patch.py
+RUN set -- /usr/share/kasmvnc/www/assets/ui-*.js && [ $# -eq 1 ] && python3 /tmp/kasmvnc-clipboard-patch.py "$1" \
+    && rm /tmp/kasmvnc-clipboard-patch.py
+
 ## Browser mode (horizon-toolbox.sh browser): Xvnc is the display and serves the web client on port 6901. The unit is
 ## not enabled, so distrobox --init and `start` never run it. No ~/.kasmpasswd = no login (the script writes one only
 ## when HORIZON_PASSWORD is set). -publicIP stops Xvnc from querying the internet for this host's address.
