@@ -267,6 +267,11 @@ class Relay(object):
                 self.owned = False
                 self.stored = None
                 self.transfers.clear()
+                # Whoever took it - Horizon included, which re-claims our own value after a grab
+                # release - is a new claim: Xvnc has already forwarded whatever they serve first (the
+                # placeholder), so the value must be republished even if it equals ours.
+                self.last_published = None
+                self.last_seen = None
         elif ev.type == PropertyNotify and ev.xproperty.state == PropertyDelete:
             self.next_chunk(int(ev.xproperty.window), int(ev.xproperty.atom))
 

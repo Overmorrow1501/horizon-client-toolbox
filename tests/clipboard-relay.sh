@@ -204,10 +204,25 @@ grep -q 'name=some-other-client' <<< "$info" || fail "relay republished another 
 cx grep -q 'owner changed mid-round' /tmp/relay.log || fail "relay did not log abandoning the round"
 wait
 
+# Horizon claiming CLIPBOARD again with the value the relay already published (it does, after a grab
+# release, with no new copy) is republished too: Xvnc has just forwarded Horizon's placeholder to the
+# browser, so staying silent leaves a single space on the host. Seen live on 2026-12-06.
+on_display "python3 /tmp/fake-horizon-owner.py --text SAMEAGAIN --placeholder-ms 300 --run-seconds 4" &
+sleep 3
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'name=horizon-clipboard-relay' <<< "$info" || fail "setup for the same-value reclaim test: first copy was not relayed: $info"
+wait
+on_display "python3 /tmp/fake-horizon-owner.py --text SAMEAGAIN --placeholder-ms 300 --run-seconds 8" &
+sleep 3
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'name=horizon-clipboard-relay' <<< "$info" ||
+    fail "Horizon re-claimed the published value and the relay stayed silent, leaving the placeholder on the host: $info"
+wait
+
 # Shipping anything that writes clipboard text to a log fails the whole task, so assert it rather
 # than trust it: --verbose was on for every section above, and every value relayed appears below.
 log=$(cx cat /tmp/relay.log)
-for leaked in RELAYTEST1 STABLE1 AFTERVANISH NEWVALUE OLDVALUE BROWSERORIGIN RICHTEST LATEVALUE FASTSETTLE VDIVALUE HOSTVALUE; do
+for leaked in RELAYTEST1 STABLE1 AFTERVANISH NEWVALUE OLDVALUE BROWSERORIGIN RICHTEST LATEVALUE FASTSETTLE VDIVALUE HOSTVALUE SAMEAGAIN; do
     ! grep -q "$leaked" <<< "$log" || fail "the relay logged clipboard text ($leaked)"
 done
 
