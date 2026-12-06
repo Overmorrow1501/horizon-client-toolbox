@@ -49,6 +49,9 @@ cx pgrep -af /usr/lib/omnissa/horizon/bin/horizon-client | grep -q -- '--desktop
 # script instead of reporting.
 cx test -x /usr/local/bin/horizon-clipboard-relay || fail "relay not installed or not executable"
 [[ $(cx pgrep -c -f horizon-clipboard-relay) -ge 1 ]] || fail "clipboard relay not running in the browser session"
+cx test -x /usr/local/bin/horizon-clipboard-nudge || fail "nudge not installed or not executable"
+# like the relay, the nudge dies with its display and comes back once with the session
+[[ $(cx pgrep -c -f horizon-clipboard-nudge) == 1 ]] || fail "nudge duplicated or missing after Xvnc restart: $(cx pgrep -c -f horizon-clipboard-nudge)"
 ! cx grep -q 'DLP_Log' /usr/local/bin/horizon-session || fail "verbose DLP logging would ship"
 # pins the decision to leave middle-click paste alone: the flag stays absent, keeping its default of 0
 ! cx grep -q 'SendPrimary' /usr/local/bin/horizon-session || fail "SendPrimary was changed"

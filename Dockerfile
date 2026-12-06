@@ -82,6 +82,11 @@ EOF
 ## printf, so it lives in the repo and is copied in. Needs nothing new: python3 and libX11.so.6 are already installed.
 COPY horizon-clipboard-relay /usr/local/bin/horizon-clipboard-relay
 
+## Horizon fetches the guest clipboard only when it loses its keyboard grab, i.e. when the pointer leaves its window -
+## never in View > Full, and in Windowed only as the user leaves the tab, too late for the browser to write it. The
+## nudge moves the :1 pointer off Horizon's window for 50 ms once input pauses, so every copy is published at once.
+COPY horizon-clipboard-nudge /usr/local/bin/horizon-clipboard-nudge
+
 ## Browser mode (horizon-toolbox.sh browser): Xvnc is the display and serves the web client on port 6901. The unit is
 ## not enabled, so distrobox --init and `start` never run it. No ~/.kasmpasswd = no login (the script writes one only
 ## when HORIZON_PASSWORD is set). -publicIP stops Xvnc from querying the internet for this host's address.
@@ -96,11 +101,13 @@ RUN printf '%s\n' '#!/bin/sh' \
     'openbox &' \
     '# VDI -> host clipboard: republish Horizon'"'"'s selection once it has settled. Dies with the session.' \
     'horizon-clipboard-relay &' \
+    '# and make Horizon publish the guest clipboard once input pauses (it only does so on losing its keyboard grab)' \
+    'horizon-clipboard-nudge &' \
     '# exit when Xvnc is gone, so systemd restarts the whole session. Full screen: in window modes Horizon keeps the' \
     '# remote desktop at its start size; full screen follows the display, which follows the browser tab.' \
     'while kill -0 $xvnc 2>/dev/null; do horizon-client --desktopSize=full; sleep 2; done' \
     'exit 1' > /usr/local/bin/horizon-session \
-    && chmod 755 /usr/local/bin/horizon-session /usr/local/bin/horizon-clipboard-relay \
+    && chmod 755 /usr/local/bin/horizon-session /usr/local/bin/horizon-clipboard-relay /usr/local/bin/horizon-clipboard-nudge \
     && printf '%s\n' '[Unit]' 'Description=Horizon client in the browser for %i' \
        '[Service]' 'User=%i' 'WorkingDirectory=~' 'ExecStart=/usr/local/bin/horizon-session' 'Restart=on-failure' 'RestartSec=2' \
        > /etc/systemd/system/horizon-browser@.service \
