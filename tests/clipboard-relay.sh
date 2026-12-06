@@ -32,7 +32,7 @@ cx systemctl start horizon-browser@test || fail "unit horizon-browser@test did n
 for _ in $(seq 30); do on_display xprop -root >/dev/null 2>&1 && break; sleep 1; done
 on_display xprop -root >/dev/null 2>&1 || fail "display :1 never came up"
 
-for f in clipboard-lib.py fake-horizon-owner.py selinfo.py abandon-incr-reader.py; do
+for f in clipboard-lib.py fake-horizon-owner.py selinfo.py abandon-incr-reader.py time-to-owner.py; do
     "${P[@]}" cp "$HERE/$f" "$NAME:/tmp/$f"
     cx chmod 644 "/tmp/$f"
 done
@@ -178,10 +178,36 @@ grep -q 'name=horizon-clipboard-relay' <<< "$info" ||
 grep -q 'text=REPEATME' <<< "$info" || fail "the repeat copy did not carry the text: $info"
 wait
 
+# the relay publishes soon after the placeholder is replaced, not after a fixed stability window:
+# the browser can only write the text while its tab is focused, so every 100 ms here is a copy lost
+# by a user who leaves the tab a little sooner. Measured before this rule: ~900-1300 ms.
+t2o=$(mktemp)
+on_display "python3 /tmp/time-to-owner.py --from-name horizon-protocol --to-name horizon-clipboard-relay --timeout-s 5" > "$t2o" &
+t2o_pid=$!
+sleep 0.3
+on_display "python3 /tmp/fake-horizon-owner.py --text FASTSETTLE --placeholder-ms 300 --run-seconds 8" &
+wait $t2o_pid || fail "relay never took ownership: $(cat "$t2o")"
+ms=$(sed -n 's/^ms=//p' "$t2o")
+rm -f "$t2o"
+(( ms <= 650 )) || fail "relay too slow after the placeholder: ${ms} ms (want <= 650)"
+wait
+
+# another client taking CLIPBOARD mid-round (in browser mode: the page uploading the host's
+# clipboard) is never republished as Horizon's - that would hand the host its own text back as if
+# the VDI had copied it, and overwrite the VDI's copy too
+on_display "python3 /tmp/fake-horizon-owner.py --text VDIVALUE --placeholder-ms 1500 --run-seconds 10" &
+sleep 0.2
+on_display "python3 /tmp/fake-horizon-owner.py --text HOSTVALUE --placeholder-ms 0 --run-seconds 10 --name some-other-client" &
+sleep 4
+info=$(on_display "python3 /tmp/selinfo.py")
+grep -q 'name=some-other-client' <<< "$info" || fail "relay republished another owner's value mid-round: $info"
+cx grep -q 'owner changed mid-round' /tmp/relay.log || fail "relay did not log abandoning the round"
+wait
+
 # Shipping anything that writes clipboard text to a log fails the whole task, so assert it rather
 # than trust it: --verbose was on for every section above, and every value relayed appears below.
 log=$(cx cat /tmp/relay.log)
-for leaked in RELAYTEST1 STABLE1 AFTERVANISH NEWVALUE OLDVALUE BROWSERORIGIN RICHTEST LATEVALUE; do
+for leaked in RELAYTEST1 STABLE1 AFTERVANISH NEWVALUE OLDVALUE BROWSERORIGIN RICHTEST LATEVALUE FASTSETTLE VDIVALUE HOSTVALUE; do
     ! grep -q "$leaked" <<< "$log" || fail "the relay logged clipboard text ($leaked)"
 done
 

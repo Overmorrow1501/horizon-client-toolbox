@@ -247,18 +247,24 @@ sudo podman exec NAME pkill -f horizon-clipboard-relay
 sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --verbose'   # Ctrl-C to stop
 ```
 
-`settled on N bytes after R reads in T ms` is the line to read. The relay decides a value has
-settled once it reads the same thing `--settle-reads` times running, so it watches for
-`(--settle-reads - 1) × --poll-ms` — 600 ms by default, against placeholders measured at
-279–324 ms. That margin is thinner than it looks: the two measurement sessions did not overlap
-(279–312 ms, then 320–324 ms on the same deployment a day later), so the duration moves. **If your
-deployment's placeholder lasts longer than the window, the relay will settle on the space and
-publish it**, and you will see `settled on 1 bytes` in the log right after a copy that had real
-text. Raise the window and restart the session:
+`settled on N bytes after R reads in T ms` is the line to read. The relay checks the selection every
+`--poll-ms` (50 ms). A value that **changes** after the relay's first read is Horizon replacing its
+placeholder, and is published as soon as it reads the same twice running, so the real text normally
+follows the placeholder by about 100 ms. A value that **never changes** is published once it has held
+for `--stable-ms`: 600 ms by default, against placeholders measured at 279–324 ms. That margin is
+thinner than it looks: the two measurement sessions did not overlap (279–312 ms, then 320–324 ms on
+the same deployment a day later), so the duration moves. **If the relay's first read already comes
+after a placeholder that outlasts `--stable-ms`, it publishes the space**, and you will see
+`settled on 1 bytes` in the log right after a copy that had real text. Raise the window and restart
+the session:
 
 ```bash
-sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --settle-reads 8 --verbose'
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --stable-ms 1200 --verbose'
 ```
+
+`owner changed mid-round, abandoning` means another client took the clipboard while the relay was
+waiting (in browser mode, the page sending the host's clipboard up). The relay leaves that value
+alone rather than republishing it as if the VDI had copied it.
 
 To make it permanent, add the flags to the `horizon-clipboard-relay &` line in
 `/usr/local/bin/horizon-session` (via the `Dockerfile`, so it survives container recreation).
