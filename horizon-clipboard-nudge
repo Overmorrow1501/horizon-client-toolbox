@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Make the Horizon client hand the guest clipboard to X after the user's input pauses.
+
+Horizon fetches the remote desktop's clipboard only when it loses its keyboard grab, which happens
+when the pointer leaves its window (measured 2026-12-06: every publish followed a real
+FocusIn/NotifyUngrab; Ctrl+C under a held grab produced no X event and no Horizon log line; a
+synthetic focus event is ignored). In browser mode the pointer rarely leaves - never in View > Full -
+so copies stayed inside the client. This watches for key/button activity, and once input has been
+idle for --idle-ms moves the pointer onto a 1x1 window of ours for --hold-ms and straight back.
+Horizon releases the grab, fetches, publishes, and grabs again when the pointer returns.
+
+It knows only whether *some* key or button is down: never which one, and it logs timestamps and
+yes/no only. It never moves the pointer while anything is held, so a drag or a held modifier is
+never interrupted, and only when the pointer is over a window of class --class.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import sys
+import time
+from ctypes import POINTER, Structure, byref, c_char, c_char_p, c_int, c_long, c_uint, c_ulong, c_void_p
+
+BUTTON_MASKS = 0x1F00  # Button1Mask .. Button5Mask
+CW_OVERRIDE_REDIRECT = 1 << 9
+INPUT_ONLY = 2
+
+
+class XSetWindowAttributes(Structure):
+    _fields_ = [("background_pixmap", c_ulong), ("background_pixel", c_ulong),
+                ("border_pixmap", c_ulong), ("border_pixel", c_ulong), ("bit_gravity", c_int),
+                ("win_gravity", c_int), ("backing_store", c_int), ("backing_planes", c_ulong),
+                ("backing_pixel", c_ulong), ("save_under", c_int), ("event_mask", c_long),
+                ("do_not_propagate_mask", c_long), ("override_redirect", c_int),
+                ("colormap", c_ulong), ("cursor", c_ulong)]
+
+
+class XClassHint(Structure):
+    _fields_ = [("res_name", c_void_p), ("res_class", c_void_p)]
+
+
+class XErrorEvent(Structure):
+    _fields_ = [("type", c_int), ("display", c_void_p), ("resourceid", c_ulong), ("serial", c_ulong),
+                ("error_code", ctypes.c_ubyte), ("request_code", ctypes.c_ubyte),
+                ("minor_code", ctypes.c_ubyte)]
+
+
+def _load_x11() -> ctypes.CDLL:
+    X = ctypes.CDLL("libX11.so.6")
+    X.XOpenDisplay.restype = c_void_p
+    X.XOpenDisplay.argtypes = [c_char_p]
+    X.XDefaultRootWindow.restype = c_ulong
+    X.XDefaultRootWindow.argtypes = [c_void_p]
+    X.XQueryPointer.argtypes = [c_void_p, c_ulong, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_int),
+                                POINTER(c_int), POINTER(c_int), POINTER(c_int), POINTER(c_uint)]
+    X.XQueryKeymap.argtypes = [c_void_p, c_char * 32]
+    X.XGetClassHint.argtypes = [c_void_p, c_ulong, POINTER(XClassHint)]
+    X.XFree.argtypes = [c_void_p]
+    X.XCreateWindow.restype = c_ulong
+    X.XCreateWindow.argtypes = [c_void_p, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_int, c_uint,
+                                c_void_p, c_ulong, POINTER(XSetWindowAttributes)]
+    X.XMapRaised.argtypes = [c_void_p, c_ulong]
+    X.XUnmapWindow.argtypes = [c_void_p, c_ulong]
+    X.XWarpPointer.argtypes = [c_void_p, c_ulong, c_ulong, c_int, c_int, c_uint, c_uint, c_int, c_int]
+    X.XSync.argtypes = [c_void_p, c_int]
+    return X
+
+
+X = _load_x11()
+_ERRORS = []
+_ERROR_HANDLER_T = ctypes.CFUNCTYPE(c_int, c_void_p, POINTER(XErrorEvent))
+
+
+def _on_x_error(_d, e):
+    # A window under the pointer can vanish between XQueryPointer and XGetClassHint. Xlib's default
+    # handler would exit the process; note the code and carry on. The I/O error handler is left as
+    # it is, so the process still exits with its display.
+    _ERRORS.append(e.contents.error_code)
+    return 0
+
+
+_ERROR_HANDLER = _ERROR_HANDLER_T(_on_x_error)
+X.XSetErrorHandler(_ERROR_HANDLER)
+
+
+class Nudge:
+    def __init__(self, args):
+        self.args = args
+        self.d = c_void_p(X.XOpenDisplay(args.display.encode() or None))
+        if not self.d.value:
+            sys.exit("horizon-clipboard-nudge: cannot open display %r" % args.display)
+        self.root = X.XDefaultRootWindow(self.d)
+        attrs = XSetWindowAttributes()
+        attrs.override_redirect = 1
+        # The target the pointer is moved onto. Kept unmapped except during a nudge, so it never
+        # covers anything; mapped and raised it is above Horizon even in full screen.
+        self.hole = X.XCreateWindow(self.d, self.root, 0, 0, 1, 1, 0, 0, INPUT_ONLY, None,
+                                    CW_OVERRIDE_REDIRECT, byref(attrs))
+        self.klass = args.klass.encode()
+
+    def log(self, msg: str) -> None:
+        if not self.args.verbose:
+            return
+        t = time.time()
+        print("%s.%03d %s" % (time.strftime("%H:%M:%S", time.localtime(t)), int(t * 1000) % 1000, msg),
+              file=sys.stderr, flush=True)
+
+    def pointer(self, win: int) -> "tuple[int, int, int, int]":
+        """(root_x, root_y, button mask, child of `win` under the pointer)."""
+        r, c = c_ulong(), c_ulong()
+        rx, ry, wx, wy, mask = c_int(), c_int(), c_int(), c_int(), c_uint()
+        X.XQueryPointer(self.d, win, byref(r), byref(c), byref(rx), byref(ry), byref(wx), byref(wy),
+                        byref(mask))
+        return rx.value, ry.value, mask.value, c.value
+
+    def input_down(self) -> bool:
+        keys = (c_char * 32)()
+        X.XQueryKeymap(self.d, keys)
+        return any(keys.raw) or bool(self.pointer(self.root)[2] & BUTTON_MASKS)
+
+    def has_class(self, win: int) -> bool:
+        hint = XClassHint()
+        if not X.XGetClassHint(self.d, win, byref(hint)):
+            return False
+        found = ctypes.cast(hint.res_class, c_char_p).value == self.klass if hint.res_class else False
+        for p in (hint.res_name, hint.res_class):
+            if p:
+                X.XFree(p)
+        return found
+
+    def over_class(self) -> bool:
+        """Is the pointer over a window of --class? Walks down from the root through every window
+        under the pointer: a window manager's frame sits between the root and the client window
+        that carries WM_CLASS."""
+        win = self.root
+        for _ in range(16):
+            child = self.pointer(win)[3]
+            if not child:
+                return False
+            if self.has_class(child):
+                return True
+            win = child
+        return False
+
+    def nudge(self) -> None:
+        if not self.over_class():
+            self.log("skipped pointer-not-over-class")
+            return
+        x, y, _, _ = self.pointer(self.root)
+        X.XMapRaised(self.d, self.hole)
+        X.XSync(self.d, 0)
+        X.XWarpPointer(self.d, 0, self.root, 0, 0, 0, 0, 0, 0)
+        X.XSync(self.d, 0)
+        time.sleep(self.args.hold_ms / 1000.0)
+        during = self.input_down()
+        # Put the pointer back only if it is still on the hole. VNC pointer events are absolute: if
+        # the user moved the mouse during the hold, Xvnc already has the new position, and warping
+        # back would jump the cursor to where it was 50 ms ago.
+        hx, hy, _, _ = self.pointer(self.root)
+        if (hx, hy) == (0, 0):
+            X.XWarpPointer(self.d, 0, self.root, 0, 0, 0, 0, x, y)
+        X.XUnmapWindow(self.d, self.hole)
+        X.XSync(self.d, 0)
+        self.log("nudged input-during-hold=%s" % ("yes" if during else "no"))
+
+    def run(self) -> None:
+        self.log("nudge: idle %d ms, hold %d ms, poll %d ms" %
+                 (self.args.idle_ms, self.args.hold_ms, self.args.poll_ms))
+        idle_s, poll_s = self.args.idle_ms / 1000.0, self.args.poll_ms / 1000.0
+        last_active, pending = 0.0, False
+        while True:
+            now = time.monotonic()
+            if self.input_down():
+                last_active, pending = now, True
+            elif pending and now - last_active >= idle_s:
+                pending = False
+                self.nudge()
+            while _ERRORS:
+                self.log("nudge: ignored X error %d" % _ERRORS.pop())
+            time.sleep(poll_s)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--display", default=os.environ.get("DISPLAY", ""))
+    # 300 ms after the last key/button release: long enough not to fire between the keys of one
+    # shortcut, short enough that the copy usually reaches the browser before the user leaves the tab
+    ap.add_argument("--idle-ms", type=int, default=300)
+    # how long the pointer stays off Horizon's window; 50 ms released the grab every time live
+    ap.add_argument("--hold-ms", type=int, default=50)
+    ap.add_argument("--poll-ms", type=int, default=30)
+    ap.add_argument("--class", dest="klass", default="Horizon-client",
+                    help="only move the pointer while it is over a window of this WM_CLASS class")
+    ap.add_argument("--verbose", action="store_true",
+                    help="log timestamps of nudges to stderr; never which key, never clipboard content")
+    Nudge(ap.parse_args(argv)).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

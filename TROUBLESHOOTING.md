@@ -42,6 +42,7 @@ Commands below marked **(in container)** run inside it; the rest run on the host
 | "Untrusted connection" warning on connect | [Certificate warning](#untrusted-connection-warning) |
 | Browser mode: page doesn't load, black tab, or asks for a login you didn't expect | [Browser mode](#browser-mode) |
 | Browser mode: page stops working when the VPN comes up | [Browser mode](#browser-mode) |
+| Browser mode: a copy from the VDI arrives late, as a space, as the host's old text, or only in Windowed | [Browser-mode copies from the VDI](#browser-mode-copies-from-the-vdi-arrive-late-or-as-a-space) |
 | Text copied in the VDI arrives as a single space, or the host clipboard stops updating | [Clipboard from the VDI](#text-copied-in-the-vdi-arrives-as-a-single-space) |
 
 ## `GLIBCXX_3.4.30 not found`
@@ -198,6 +199,48 @@ ls -t /tmp/omnissa-$USER/                                          # (in contain
 | Black tab, a window flashes every 2 s | The client exits at once and the loop restarts it | Read the newest `horizon-client-*.log` and the journal above |
 | The page dies right after `vpn` connects | The VPN routes cover podman's bridge network (`10.88.0.0/16`), so replies to the published port go into the tunnel | `sudo podman exec NAME ip route`: a VPN route over `10.88.*` confirms it; give podman another subnet (`network.default_subnet` in `containers.conf`) |
 
+## Browser mode: copies from the VDI arrive late or as a space
+
+Copy in the VDI, then paste on the host: the host gets the text if the tab stayed focused for about
+a second after the copy. Two things stand between them, both measured on 2026-12-06 against a live
+Windows VDI in Brave:
+
+1. **Horizon hands the VDI's clipboard to X only when it loses its keyboard grab** - when the pointer
+   leaves its window - not when you press Ctrl+C. Every handover followed a real grab release by
+   0.04-0.33 s; a copy made while the grab was held produced no X event and no Horizon log line. In
+   View > Full the window covers the display, so the pointer never left and copies stayed inside
+   Horizon. `horizon-clipboard-nudge` fixes that: once your keys and buttons have been idle for 300 ms
+   it moves the pointer onto a 1x1 window of its own for 50 ms and back, and Horizon publishes.
+2. **The browser writes the host clipboard only while the tab is focused.** The text reaches the page
+   ~0.8 s after the copy (0.3 s idle, ~0.1 s handover, ~0.3 s placeholder, ~0.1 s relay). Leave the
+   tab sooner and Chromium refuses the write. The image patches KasmVNC's page so the refused value is
+   kept and written when the tab regains focus, unless you copied something on the host meanwhile;
+   before the patch the page dropped it and sent the host's clipboard into the VDI on your next
+   click, so Windows lost the copy too.
+
+**Check the pieces** (each should print exactly one process):
+
+```bash
+sudo podman exec NAME pgrep -af horizon-clipboard-nudge
+sudo podman exec NAME pgrep -af horizon-clipboard-relay
+```
+
+**Watch the nudge** (it logs timestamps and yes/no only - never which key):
+
+```bash
+sudo podman exec NAME pkill -f horizon-clipboard-nudge
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-nudge --verbose'   # Ctrl-C to stop
+```
+
+After a copy you should see `nudged input-during-hold=no` about 0.3 s after you release the keys.
+`skipped pointer-not-over-class` means the pointer was not over a Horizon window, so there was no grab
+to release. No line at all after a copy means no key or button press was seen.
+
+**Is the page patched?** The browser may still run the old page after an image update: reload the tab
+with Ctrl+Shift+R. Then, in DevTools, a refused write still logs `Error writing to client clipboard:
+NotAllowedError: ... Document is not focused` - that is expected when you leave quickly - but the copy
+should now land on the host as soon as you click back into the tab.
+
 ## Text copied in the VDI arrives as a single space
 
 Or the host clipboard stops updating from the VDI altogether, while host → VDI keeps working.
@@ -247,18 +290,24 @@ sudo podman exec NAME pkill -f horizon-clipboard-relay
 sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --verbose'   # Ctrl-C to stop
 ```
 
-`settled on N bytes after R reads in T ms` is the line to read. The relay decides a value has
-settled once it reads the same thing `--settle-reads` times running, so it watches for
-`(--settle-reads - 1) × --poll-ms` — 600 ms by default, against placeholders measured at
-279–324 ms. That margin is thinner than it looks: the two measurement sessions did not overlap
-(279–312 ms, then 320–324 ms on the same deployment a day later), so the duration moves. **If your
-deployment's placeholder lasts longer than the window, the relay will settle on the space and
-publish it**, and you will see `settled on 1 bytes` in the log right after a copy that had real
-text. Raise the window and restart the session:
+`settled on N bytes after R reads in T ms` is the line to read. The relay checks the selection every
+`--poll-ms` (50 ms). A value that **changes** after the relay's first read is Horizon replacing its
+placeholder, and is published as soon as it reads the same twice running, so the real text normally
+follows the placeholder by about 100 ms. A value that **never changes** is published once it has held
+for `--stable-ms`: 600 ms by default, against placeholders measured at 279–324 ms. That margin is
+thinner than it looks: the two measurement sessions did not overlap (279–312 ms, then 320–324 ms on
+the same deployment a day later), so the duration moves. **If the relay's first read already comes
+after a placeholder that outlasts `--stable-ms`, it publishes the space**, and you will see
+`settled on 1 bytes` in the log right after a copy that had real text. Raise the window and restart
+the session:
 
 ```bash
-sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --settle-reads 8 --verbose'
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-relay --stable-ms 1200 --verbose'
 ```
+
+`owner changed mid-round, abandoning` means another client took the clipboard while the relay was
+waiting (in browser mode, the page sending the host's clipboard up). The relay leaves that value
+alone rather than republishing it as if the VDI had copied it.
 
 To make it permanent, add the flags to the `horizon-clipboard-relay &` line in
 `/usr/local/bin/horizon-session` (via the `Dockerfile`, so it survives container recreation).

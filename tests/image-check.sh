@@ -49,11 +49,21 @@ cx pgrep -af /usr/lib/omnissa/horizon/bin/horizon-client | grep -q -- '--desktop
 # script instead of reporting.
 cx test -x /usr/local/bin/horizon-clipboard-relay || fail "relay not installed or not executable"
 [[ $(cx pgrep -c -f horizon-clipboard-relay) -ge 1 ]] || fail "clipboard relay not running in the browser session"
+cx test -x /usr/local/bin/horizon-clipboard-nudge || fail "nudge not installed or not executable"
+# like the relay, the nudge dies with its display and comes back once with the session
+[[ $(cx pgrep -c -f horizon-clipboard-nudge) == 1 ]] || fail "nudge duplicated or missing after Xvnc restart: $(cx pgrep -c -f horizon-clipboard-nudge)"
 ! cx grep -q 'DLP_Log' /usr/local/bin/horizon-session || fail "verbose DLP logging would ship"
 # pins the decision to leave middle-click paste alone: the flag stays absent, keeping its default of 0
 ! cx grep -q 'SendPrimary' /usr/local/bin/horizon-session || fail "SendPrimary was changed"
 [[ $(cx rpm -q opensc) == opensc-0.23.0-6.el9* ]] || fail "opensc pin lost"
 cx grep -q -- '-publicIP' /usr/local/bin/horizon-session || fail "Xvnc would query the public IP"
+# the page served to the browser is the patched one: a refused clipboard write is kept, not dropped
+# (fetched into variables first: under pipefail, `curl | grep -q` fails when grep stops reading early)
+index=$(curl -s "http://127.0.0.1:$PORT/")
+bundle=$(grep -o 'assets/ui-[A-Za-z0-9_-]*\.js' <<< "$index" | head -1 || true)
+[[ -n $bundle ]] || fail "no ui bundle referenced by the page"
+js=$(curl -s "http://127.0.0.1:$PORT/$bundle")
+grep -q '_htbResolve' <<< "$js" || fail "KasmVNC page is not patched ($bundle)"
 # openbox rule: the server selector stays a normal window (only the VDI session window is maximized)
 launcher=$(cx su - test -c 'DISPLAY=:1 xdotool search --name "^Omnissa Horizon Client$"' | head -1)
 [[ -n $launcher ]] || fail "launcher window not found"
