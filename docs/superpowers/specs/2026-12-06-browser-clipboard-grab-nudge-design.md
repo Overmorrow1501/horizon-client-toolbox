@@ -155,6 +155,22 @@ builder's call, as long as the fail-loud property holds.
   Windows' clipboard unchanged; copy on host, return → host text pasted in Windows; 5 min normal use
   with no oddities in Windows.
 
+## Verification run (2026-12-06, live Windows VDI, Brave on niri, image built from this branch)
+
+- Every VDI copy in Full and Windowed reached X and was republished by the relay 0.42-0.45 s after
+  Horizon's claim (relay `settled ... in 316-371 ms`); the host had the real text ~0.55 s after the
+  claim. Sizes from 5 bytes to 63701 bytes (INCR) all arrived.
+- C2: a copy whose write was refused (tab left immediately) landed on the host when the user came
+  back to the tab, and nothing was uploaded into the VDI. Host -> VDI worked every time (5/5).
+- Nudge: 141 nudges over the session, 7 overlapping a key or button press; the user saw nothing odd
+  in Windows.
+- Found and fixed during the run: Horizon re-claims CLIPBOARD with the value the relay already
+  published (after a grab release, no new copy); the relay declined to re-claim and the host was left
+  with the forwarded placeholder (a space). The relay now forgets its published value whenever it
+  loses ownership; a test reproduces the case. After the fix the same situation occurred live once
+  (500 bytes re-claimed) and the host got the text.
+- Not exercised: the known gap below (no `skipped pointer-not-over-class` was logged all session).
+
 ## Known gap (measured live, not designed around)
 
 Windowed with the pointer parked outside Horizon's window: Horizon holds no grab then, so a nudge is

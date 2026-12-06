@@ -42,6 +42,7 @@ Commands below marked **(in container)** run inside it; the rest run on the host
 | "Untrusted connection" warning on connect | [Certificate warning](#untrusted-connection-warning) |
 | Browser mode: page doesn't load, black tab, or asks for a login you didn't expect | [Browser mode](#browser-mode) |
 | Browser mode: page stops working when the VPN comes up | [Browser mode](#browser-mode) |
+| Browser mode: a copy from the VDI arrives late, as a space, as the host's old text, or only in Windowed | [Browser-mode copies from the VDI](#browser-mode-copies-from-the-vdi-arrive-late-or-as-a-space) |
 | Text copied in the VDI arrives as a single space, or the host clipboard stops updating | [Clipboard from the VDI](#text-copied-in-the-vdi-arrives-as-a-single-space) |
 
 ## `GLIBCXX_3.4.30 not found`
@@ -197,6 +198,48 @@ ls -t /tmp/omnissa-$USER/                                          # (in contain
 | Login asked although you didn't want one, or the password is forgotten | The login follows `HORIZON_PASSWORD` of the current start | `stop`, then `browser` with or without `HORIZON_PASSWORD` |
 | Black tab, a window flashes every 2 s | The client exits at once and the loop restarts it | Read the newest `horizon-client-*.log` and the journal above |
 | The page dies right after `vpn` connects | The VPN routes cover podman's bridge network (`10.88.0.0/16`), so replies to the published port go into the tunnel | `sudo podman exec NAME ip route`: a VPN route over `10.88.*` confirms it; give podman another subnet (`network.default_subnet` in `containers.conf`) |
+
+## Browser mode: copies from the VDI arrive late or as a space
+
+Copy in the VDI, then paste on the host: the host gets the text if the tab stayed focused for about
+a second after the copy. Two things stand between them, both measured on 2026-12-06 against a live
+Windows VDI in Brave:
+
+1. **Horizon hands the VDI's clipboard to X only when it loses its keyboard grab** - when the pointer
+   leaves its window - not when you press Ctrl+C. Every handover followed a real grab release by
+   0.04-0.33 s; a copy made while the grab was held produced no X event and no Horizon log line. In
+   View > Full the window covers the display, so the pointer never left and copies stayed inside
+   Horizon. `horizon-clipboard-nudge` fixes that: once your keys and buttons have been idle for 300 ms
+   it moves the pointer onto a 1x1 window of its own for 50 ms and back, and Horizon publishes.
+2. **The browser writes the host clipboard only while the tab is focused.** The text reaches the page
+   ~0.8 s after the copy (0.3 s idle, ~0.1 s handover, ~0.3 s placeholder, ~0.1 s relay). Leave the
+   tab sooner and Chromium refuses the write. The image patches KasmVNC's page so the refused value is
+   kept and written when the tab regains focus, unless you copied something on the host meanwhile;
+   before the patch the page dropped it and sent the host's clipboard into the VDI on your next
+   click, so Windows lost the copy too.
+
+**Check the pieces** (each should print exactly one process):
+
+```bash
+sudo podman exec NAME pgrep -af horizon-clipboard-nudge
+sudo podman exec NAME pgrep -af horizon-clipboard-relay
+```
+
+**Watch the nudge** (it logs timestamps and yes/no only - never which key):
+
+```bash
+sudo podman exec NAME pkill -f horizon-clipboard-nudge
+sudo podman exec NAME su - $USER -c 'DISPLAY=:1 horizon-clipboard-nudge --verbose'   # Ctrl-C to stop
+```
+
+After a copy you should see `nudged input-during-hold=no` about 0.3 s after you release the keys.
+`skipped pointer-not-over-class` means the pointer was not over a Horizon window, so there was no grab
+to release. No line at all after a copy means no key or button press was seen.
+
+**Is the page patched?** The browser may still run the old page after an image update: reload the tab
+with Ctrl+Shift+R. Then, in DevTools, a refused write still logs `Error writing to client clipboard:
+NotAllowedError: ... Document is not focused` - that is expected when you leave quickly - but the copy
+should now land on the host as soon as you click back into the tab.
 
 ## Text copied in the VDI arrives as a single space
 
